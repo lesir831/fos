@@ -1,0 +1,105 @@
+{
+  "features": [
+    "refractivity"
+  ],
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.14510,0.18824,0.17647,1.00000",
+          "extended-srgb:0.06275,0.10196,0.09412,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.09412,0.12549,0.12157,1.00000",
+          "extended-srgb:0.05098,0.07059,0.06275,1.00000"
+        ]
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "Sliding-key",
+      "layers": [
+        {
+          "name": "Sliding-key",
+          "image-name": "Sliding-key.svg",
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.92549,1.00000,0.65882,1.00000",
+                  "extended-srgb:0.79608,0.93725,0.41569,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:1.0000,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "refractivity": {
+        "enabled": true,
+        "depth": 0.06,
+        "strength": 0.09
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.04
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.015
+      }
+    },
+    {
+      "name": "Socket",
+      "layers": [
+        {
+          "name": "Socket",
+          "image-name": "Socket.svg",
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.86275,0.97647,0.48627,1.00000",
+                  "extended-srgb:0.61569,0.90980,0.18431,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:0.8600,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "refractivity": {
+        "enabled": true,
+        "depth": 0.06,
+        "strength": 0.09
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.04
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.015
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

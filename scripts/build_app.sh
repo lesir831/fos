@@ -195,9 +195,8 @@ resolve_signing_identity "${REQUESTED_IDENTITY}" "${EXPLICIT_ADHOC}"
 INFO_PLIST="${PROJECT_ROOT}/Resources/Info.plist"
 ENTITLEMENTS="${PROJECT_ROOT}/Resources/FOS.entitlements"
 APP_ICON_ICNS="${PROJECT_ROOT}/Resources/AppIcon/AppIcon.icns"
-APP_ICON_ICONSET="${PROJECT_ROOT}/Resources/AppIcon/AppIcon.iconset"
+APP_ICON_SOURCE="${PROJECT_ROOT}/Design/IconStudies/Round-04/B-Peep-Finder-Blue.icon"
 ASSETS_XCASSETS="${PROJECT_ROOT}/Resources/Assets.xcassets"
-MENUBAR_ICON_DIR="${PROJECT_ROOT}/Resources/MenuBarIcon"
 
 echo "==> Building FOS (${CONFIGURATION}, arm64-only)..."
 cd "${PROJECT_ROOT}"
@@ -233,50 +232,30 @@ plutil -lint "${APP_BUNDLE}/Contents/Info.plist" >/dev/null
 plutil -lint "${ENTITLEMENTS}" >/dev/null
 printf 'APPL????' > "${APP_BUNDLE}/Contents/PkgInfo"
 
-# Asset Catalog (Assets.car) if Assets.xcassets exists and actool is available.
-# Run BEFORE copying AppIcon.icns so actool's minimal legacy .icns stub does not overwrite
-# the full 10-resolution (up to 1024x1024) AppIcon.icns.
-ASSETS_STATUS="skipped"
-if [[ -d "${ASSETS_XCASSETS}" ]] && xcrun --find actool >/dev/null 2>&1; then
-    ACTOOL_TMP_PLIST="$(mktemp -t fos_actool_info.XXXXXX.plist)"
-    if xcrun actool "${ASSETS_XCASSETS}" \
+# Keep the public AppIcon asset name independent of the selected design's filename.
+ASSETS_STATUS="unavailable (using AppIcon.icns)"
+if xcrun --find actool >/dev/null 2>&1; then
+    ACTOOL_WORK="$(mktemp -d -t fos_actool)"
+    trap 'rm -rf "${ACTOOL_WORK}"' EXIT
+    ASSET_INPUTS=("${ASSETS_XCASSETS}")
+    ASSETS_STATUS="legacy asset catalog"
+    if xcrun --find ictool >/dev/null 2>&1; then
+        cp -R "${APP_ICON_SOURCE}" "${ACTOOL_WORK}/AppIcon.icon"
+        ASSET_INPUTS+=("${ACTOOL_WORK}/AppIcon.icon")
+        ASSETS_STATUS="Liquid Glass asset catalog"
+    fi
+
+    xcrun actool "${ASSET_INPUTS[@]}" \
         --compile "${APP_BUNDLE}/Contents/Resources" \
         --platform macosx \
         --minimum-deployment-target 14.0 \
         --app-icon AppIcon \
-        --output-partial-info-plist "${ACTOOL_TMP_PLIST}" >/dev/null 2>&1; then
-        ASSETS_STATUS="Assets.car"
-    else
-        echo "Warning: actool compilation failed; continuing with AppIcon.icns" >&2
-        ASSETS_STATUS="failed (fallback to icns)"
-    fi
-    rm -f "${ACTOOL_TMP_PLIST}"
+        --output-format human-readable-text \
+        --output-partial-info-plist "${ACTOOL_WORK}/partial.plist"
 fi
 
-# App Icon (.icns) — install full multi-resolution AppIcon.icns after actool
-ICON_STATUS="missing"
-if [[ -f "${APP_ICON_ICNS}" ]]; then
-    cp -f "${APP_ICON_ICNS}" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
-    ICON_STATUS="AppIcon.icns"
-elif [[ -d "${APP_ICON_ICONSET}" ]]; then
-    iconutil -c icns "${APP_ICON_ICONSET}" -o "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
-    ICON_STATUS="AppIcon.icns (compiled from iconset)"
-fi
-
-# Menu bar icon resources
-MENUBAR_STATUS="none"
-if [[ -d "${MENUBAR_ICON_DIR}" ]]; then
-    COPIED_COUNT=0
-    for asset in "${MENUBAR_ICON_DIR}"/*.png "${MENUBAR_ICON_DIR}"/*.pdf; do
-        if [[ -f "${asset}" ]]; then
-            cp "${asset}" "${APP_BUNDLE}/Contents/Resources/"
-            COPIED_COUNT=$((COPIED_COUNT + 1))
-        fi
-    done
-    if [[ ${COPIED_COUNT} -gt 0 ]]; then
-        MENUBAR_STATUS="${COPIED_COUNT} file(s)"
-    fi
-fi
+# Replace actool's reduced legacy stub with the full-size matching icon.
+cp "${APP_ICON_ICNS}" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 
 # Codesign with entitlements
 if [[ "${IS_REAL_CERT}" == "true" ]]; then
@@ -336,9 +315,9 @@ echo "==> Build succeeded!"
 echo "    Bundle:       ${APP_BUNDLE}"
 echo "    Binary:       ${FILE_DESC}"
 echo "    Archs (lipo): ${FINAL_ARCHS}"
-echo "    App Icon:     ${ICON_STATUS}"
+echo "    App Icon:     AppIcon.icns"
 echo "    Assets.car:   ${ASSETS_STATUS}"
-echo "    MenuBar Icon: ${MENUBAR_STATUS}"
+echo "    MenuBar Icon: embedded template"
 echo "    Identity:     ${RESOLVED_SIGN_NAME} (${RESOLVED_SIGN_IDENTITY})"
 if [[ -n "${CODESIGN_AUTHORITIES}" ]]; then
     while IFS= read -r auth_line; do

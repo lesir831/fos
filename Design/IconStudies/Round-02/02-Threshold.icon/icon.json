@@ -1,0 +1,99 @@
+{
+  "features": [
+    "refractivity"
+  ],
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.38039,0.25098,0.31373,1.00000",
+          "extended-srgb:0.15294,0.11765,0.20392,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.20784,0.12549,0.20392,1.00000",
+          "extended-srgb:0.09020,0.05882,0.12549,1.00000"
+        ]
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "Caustic",
+      "layers": [
+        {
+          "name": "Caustic",
+          "image-name": "Caustic.png",
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:1.00000,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.08
+      },
+      "refractivity": {
+        "enabled": true,
+        "strength": 0.16,
+        "depth": 0.09
+      }
+    },
+    {
+      "name": "Amber-arch",
+      "layers": [
+        {
+          "name": "Amber-arch",
+          "image-name": "Amber-arch.png"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.19
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.04
+      },
+      "refractivity": {
+        "enabled": true,
+        "strength": 0.09,
+        "depth": 0.09
+      }
+    },
+    {
+      "name": "Threshold light",
+      "layers": [
+        {
+          "name": "Threshold light",
+          "image-name": "Threshold-light.png",
+          "glass": false
+        }
+      ],
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

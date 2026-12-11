@@ -868,7 +868,6 @@ final class AboutIconHaloView: NSView {
         haloLayer.locations = [0.0, 0.45, 1.0]
         layer?.addSublayer(haloLayer)
 
-        iconImageView.image = FOSTheme.appIconImage()
         iconImageView.imageScaling = .scaleProportionallyUpOrDown
         iconImageView.wantsLayer = true
         iconImageView.layer?.masksToBounds = false
@@ -907,6 +906,7 @@ final class AboutIconHaloView: NSView {
         let dark = PrefsStyle.isDark(effectiveAppearance)
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let glowBase = NSColor(srgbRed: 0.20, green: 0.50, blue: 1.0, alpha: 1.0)
+            iconImageView.image = FOSTheme.appIconImage()
             haloLayer.colors = [
                 glowBase.withAlphaComponent(dark ? 0.26 : 0.16).cgColor,
                 glowBase.withAlphaComponent(dark ? 0.09 : 0.05).cgColor,

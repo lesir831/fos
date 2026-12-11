@@ -1,0 +1,190 @@
+{
+  "features": [
+    "refractivity"
+  ],
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:1.00000,0.69020,0.60784,1.00000",
+          "extended-srgb:0.98824,0.54902,0.51373,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.45882,0.26275,0.30980,1.00000",
+          "extended-srgb:0.28627,0.15686,0.23137,1.00000"
+        ]
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "Smile-bar",
+      "layers": [
+        {
+          "name": "Smile-bar",
+          "image-name": "Smile-bar.svg",
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.54510,0.27843,0.39608,1.00000",
+                  "extended-srgb:0.38039,0.16863,0.31765,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:0.5800,1.00000"
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "solid": "extended-srgb:0.92549,0.59216,0.66275,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "refractivity": {
+        "enabled": true,
+        "depth": 0.06,
+        "strength": 0.09
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.04
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.015
+      }
+    },
+    {
+      "name": "Wink",
+      "layers": [
+        {
+          "name": "Wink",
+          "image-name": "Wink.svg",
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.22353,0.18824,0.27451,1.00000",
+                  "extended-srgb:0.15294,0.12549,0.19608,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:0.2000,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "refractivity": {
+        "enabled": true,
+        "depth": 0.06,
+        "strength": 0.09
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.04
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.015
+      }
+    },
+    {
+      "name": "Title-slot",
+      "layers": [
+        {
+          "name": "Title-slot",
+          "image-name": "Title-slot.svg",
+          "fill-specializations": [
+            {
+              "value": {
+                "solid": "extended-srgb:0.90980,0.72549,0.61961,1.00000"
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:0.5800,1.00000"
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "solid": "extended-srgb:0.90980,0.72549,0.61961,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "refractivity": {
+        "enabled": true,
+        "depth": 0.06,
+        "strength": 0.09
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.04
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.015
+      }
+    },
+    {
+      "name": "Pane",
+      "layers": [
+        {
+          "name": "Pane",
+          "image-name": "Pane.svg",
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:1.00000,0.98431,0.94118,1.00000",
+                  "extended-srgb:1.00000,0.94118,0.80784,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:1.0000,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "refractivity": {
+        "enabled": true,
+        "depth": 0.06,
+        "strength": 0.09
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.04
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.015
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

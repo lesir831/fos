@@ -31,7 +31,7 @@ public final class StatusBarController: NSObject, StatusBarControlling {
         !backingMenu.items.isEmpty
     }
 
-    public private(set) var isEnabled: Bool = true
+    public private(set) var isEnabled: Bool
     public private(set) var isAccessibilityTrusted: Bool = false
     public private(set) var activeDialog: OpenSaveDialogInfo?
     public private(set) var providerStatuses: [ProviderStatusSummary] = []
@@ -57,6 +57,7 @@ public final class StatusBarController: NSObject, StatusBarControlling {
         testDialogHelper: TestDialogHelper = .shared
     ) {
         self.settings = settings
+        self.isEnabled = settings.isEnabled
         self.folderProvider = folderProvider
         self.testDialogHelper = testDialogHelper
         self.backingMenu = NSMenu(title: "FOS")

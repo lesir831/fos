@@ -1,0 +1,81 @@
+{
+  "features": [
+    "refractivity"
+  ],
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:1.00000,0.95294,0.85882,1.00000",
+          "extended-srgb:0.89804,0.84314,0.76863,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.21961,0.28235,0.26275,1.00000",
+          "extended-srgb:0.07843,0.16471,0.16471,1.00000"
+        ]
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "Index-cards",
+      "layers": [
+        {
+          "name": "Index-cards",
+          "image-name": "Index-cards.png",
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:1.00000,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.08
+      },
+      "refractivity": {
+        "enabled": true,
+        "strength": 0.16,
+        "depth": 0.09
+      }
+    },
+    {
+      "name": "Jade-bellows",
+      "layers": [
+        {
+          "name": "Jade-bellows",
+          "image-name": "Jade-bellows.png"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.19
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.04
+      },
+      "refractivity": {
+        "enabled": true,
+        "strength": 0.09,
+        "depth": 0.09
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

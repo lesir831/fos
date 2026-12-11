@@ -816,8 +816,8 @@ public final class PreferencesWindowController: NSWindowController, PreferencesC
         subtitleLabel.alignment = .center
 
         let mainBundle = Bundle.main
-        let shortVersion = (mainBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.1.1"
-        let buildNumber = (mainBundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "3"
+        let shortVersion = (mainBundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.1.2"
+        let buildNumber = (mainBundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "4"
         let bundleID = mainBundle.bundleIdentifier ?? "net.lesir.fos"
 
         let versionBadge = PrefsStatusBadgeView(text: "版本 \(shortVersion) (\(buildNumber))", tone: .neutral)

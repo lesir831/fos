@@ -1,0 +1,143 @@
+{
+  "features": [
+    "refractivity"
+  ],
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.89804,0.96863,0.92549,1.00000",
+          "extended-srgb:0.66275,0.80392,0.74118,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.14118,0.28235,0.23529,1.00000",
+          "extended-srgb:0.04706,0.14902,0.12157,1.00000"
+        ]
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "Middle-fold",
+      "layers": [
+        {
+          "name": "Middle-fold",
+          "image-name": "03-Middle-fold.svg",
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.22353,0.72549,0.55294,1.00000",
+                  "extended-srgb:0.00000,0.45882,0.34118,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:0.7000,1.0000"
+              }
+            }
+          ]
+        }
+      ],
+      "refractivity": {
+        "enabled": true,
+        "depth": 0.16,
+        "strength": 0.28
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.18
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.16
+      }
+    },
+    {
+      "name": "Upper-fold",
+      "layers": [
+        {
+          "name": "Upper-fold",
+          "image-name": "02-Upper-fold.svg",
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.63137,1.00000,0.85882,1.00000",
+                  "extended-srgb:0.32941,0.78824,0.64314,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:1.0000,1.0000"
+              }
+            }
+          ]
+        }
+      ],
+      "refractivity": {
+        "enabled": true,
+        "depth": 0.16,
+        "strength": 0.28
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.22
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.16
+      }
+    },
+    {
+      "name": "Folded-spine",
+      "layers": [
+        {
+          "name": "Folded-spine",
+          "image-name": "01-Folded-spine.svg",
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.19608,0.55686,0.47451,1.00000",
+                  "extended-srgb:0.07059,0.32157,0.27059,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:0.5200,1.0000"
+              }
+            }
+          ]
+        }
+      ],
+      "refractivity": {
+        "enabled": true,
+        "depth": 0.16,
+        "strength": 0.28
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.19
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.16
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

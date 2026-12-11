@@ -710,6 +710,30 @@ final class UIBuilderTests: XCTestCase {
 
     // MARK: - 3. StatusBarController Tests
 
+    func testMenuBarUsesTheSameTemplateAndPausedStateWithAndWithoutMenuHelper() throws {
+        settings.isEnabled = false
+        let helperURL = URL(fileURLWithPath: "/usr/bin/true")
+        for executableURL in [helperURL, nil] {
+            let controller = OutOfProcessStatusBarController(
+                settings: settings,
+                executableURLProvider: { executableURL }
+            )
+            controller.setup()
+            defer { controller.teardown() }
+
+            let button = try XCTUnwrap(controller.statusItem?.button)
+            let icon = try XCTUnwrap(button.image)
+            XCTAssertTrue(icon.isTemplate)
+            XCTAssertEqual(icon.size, NSSize(width: 18, height: 18))
+            XCTAssertTrue(button.appearsDisabled)
+            XCTAssertTrue(button.isEnabled, "Paused users must still be able to open the menu")
+
+            controller.update(isEnabled: true, isAccessibilityTrusted: true, activeDialog: nil, providerStatuses: [])
+            XCTAssertFalse(button.appearsDisabled)
+            XCTAssertTrue(button.image === icon)
+        }
+    }
+
     func testStatusBarControllerSetupMenuAndStateUpdates() {
         final class SpyStatusDelegate: StatusBarDelegate {
             var toggleCount = 0

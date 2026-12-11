@@ -1,0 +1,162 @@
+{
+  "features": [
+    "refractivity"
+  ],
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "display-p3:0.00000,0.76100,1.00000,1.00000",
+          "display-p3:0.22000,0.64500,1.00000,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": "system-dark"
+    }
+  ],
+  "groups": [
+    {
+      "layers": [
+        {
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.09020,0.28628,0.43922,1.00000",
+                  "extended-srgb:0.06274,0.20392,0.34118,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "solid": "extended-srgb:0.39608,0.83529,1.00000,1.00000"
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:0.70000,1.00000"
+              }
+            }
+          ],
+          "image-name": "Smile-bar.svg",
+          "name": "Smile-bar",
+          "position": {
+            "scale": 1,
+            "translation-in-points": [
+              2.0499999999999545,
+              21
+            ]
+          },
+          "glass": false
+        }
+      ],
+      "name": "Smile-bar",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "specular": false
+    },
+    {
+      "layers": [
+        {
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.07059,0.14902,0.21961,1.00000",
+                  "extended-srgb:0.06274,0.11373,0.16078,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:0.20000,1.00000"
+              }
+            }
+          ],
+          "glass": false,
+          "image-name": "Wink.svg",
+          "name": "Wink"
+        }
+      ],
+      "name": "Wink",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "layers": [],
+      "name": "Title-slot",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "layers": [
+        {
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.98039,0.99216,1.00000,1.00000",
+                  "extended-srgb:0.89020,0.95686,1.00000,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:1.00000,1.00000"
+              }
+            }
+          ],
+          "image-name": "Pane.svg",
+          "name": "Pane"
+        }
+      ],
+      "name": "Pane",
+      "refractivity": {
+        "depth": 0.06,
+        "enabled": true,
+        "strength": 0.09
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.015
+      },
+      "specular-specializations": [
+        {
+          "appearance": "tinted",
+          "value": false
+        }
+      ],
+      "translucency": {
+        "enabled": true,
+        "value": 0.04
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

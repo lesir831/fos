@@ -13,7 +13,7 @@ import Foundation
 
 struct Config {
     var outputDir: String
-    var version: String = "1.1.1"
+    var version: String = "1.1.2"
     var canvasWidth: CGFloat = 660.0
     var canvasHeight: CGFloat = 420.0
     var leftX: CGFloat = 185.0
@@ -38,7 +38,7 @@ let defaultPlistVersion: String = {
        !ver.isEmpty {
         return ver
     }
-    return "1.1.1"
+    return "1.1.2"
 }()
 var config = Config(
     outputDir: "\(defaultProjectRoot)/Resources/DMG",

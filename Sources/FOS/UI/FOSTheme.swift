@@ -1007,58 +1007,16 @@ public enum FOSTheme {
         return rasterized
     }
 
-    /// Loads the template menu bar icon directly from the compact `MenuBarIcon@2x.png` / `MenuBarIcon.png`
-    /// bundle resource first (avoiding mapping the 1.78 MB `Assets.car` / CoreUI asset catalog at startup),
-    /// falling back to `Bundle.main.image(forResource:)` or an SF Symbol.
-    public static func menuBarIconImage() -> NSImage {
-        for candidate in ["MenuBarIcon@2x", "MenuBarIcon"] {
-            if let url = Bundle.main.url(forResource: candidate, withExtension: "png") {
-                let image: NSImage? = autoreleasepool {
-                    guard let data = try? Data(contentsOf: url),
-                          let rep = NSBitmapImageRep(data: data) else {
-                        return nil
-                    }
-                    let targetSize = NSSize(width: 18, height: 18)
-                    rep.size = targetSize
-                    let img = NSImage(size: targetSize)
-                    img.addRepresentation(rep)
-                    img.isTemplate = true
-                    return img
-                }
-                if let image {
-                    return image
-                }
-            }
-        }
-
-        if let named = Bundle.main.image(forResource: NSImage.Name("MenuBarIcon")) {
-            let copy = named.copy() as? NSImage ?? named
-            copy.size = NSSize(width: 18, height: 18)
-            copy.isTemplate = true
-            return copy
-        }
-
-        if let symbol = NSImage(
-            systemSymbolName: "folder.badge.gearshape",
-            accessibilityDescription: "FOS"
-        ) {
-            let configured = symbol.withSymbolConfiguration(
-                NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
-            ) ?? symbol
-            configured.isTemplate = true
-            return configured
-        }
-
-        let fallback = NSImage(size: NSSize(width: 18, height: 18))
-        fallback.isTemplate = true
-        return fallback
-    }
-
     /// Loads the application icon for the Preferences About view, rasterized down to `128×128@2x`
     /// (~256 KB) inside an `autoreleasepool` so `1024×1024` `icns` bitmaps (~4 MB) are never retained.
     public static func appIconImage() -> NSImage {
         let targetSize = NSSize(width: 128, height: 128)
         return autoreleasepool {
+            let bundleURL = Bundle.main.bundleURL
+            if bundleURL.pathExtension == "app" {
+                let icon = NSWorkspace.shared.icon(forFile: bundleURL.path)
+                return rasterizedImage(from: icon, size: targetSize, scale: 2.0)
+            }
             if let icnsURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
                let loaded = NSImage(contentsOf: icnsURL) {
                 return rasterizedImage(from: loaded, size: targetSize, scale: 2.0)

@@ -1,0 +1,143 @@
+{
+  "features": [
+    "refractivity"
+  ],
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.40000,0.47451,0.79608,1.00000",
+          "extended-srgb:0.09804,0.15686,0.32941,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.14510,0.17255,0.33333,1.00000",
+          "extended-srgb:0.05490,0.09020,0.19608,1.00000"
+        ]
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "Folder-lip",
+      "layers": [
+        {
+          "name": "Folder-lip",
+          "image-name": "03-Folder-lip.svg",
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.57647,0.89412,1.00000,1.00000",
+                  "extended-srgb:0.20000,0.50980,0.89804,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:0.7000,1.0000"
+              }
+            }
+          ]
+        }
+      ],
+      "refractivity": {
+        "enabled": true,
+        "depth": 0.16,
+        "strength": 0.28
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.31
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.16
+      }
+    },
+    {
+      "name": "Jump-arrow",
+      "layers": [
+        {
+          "name": "Jump-arrow",
+          "image-name": "02-Jump-arrow.svg",
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:1.00000,0.98824,0.95686,1.00000",
+                  "extended-srgb:0.85882,0.92941,1.00000,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:1.0000,1.0000"
+              }
+            }
+          ]
+        }
+      ],
+      "refractivity": {
+        "enabled": true,
+        "depth": 0.16,
+        "strength": 0.28
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.12
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.16
+      }
+    },
+    {
+      "name": "Folder-back",
+      "layers": [
+        {
+          "name": "Folder-back",
+          "image-name": "01-Folder-back.svg",
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.57647,0.61569,1.00000,1.00000",
+                  "extended-srgb:0.27451,0.28235,0.74510,1.00000"
+                ]
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:0.5200,1.0000"
+              }
+            }
+          ]
+        }
+      ],
+      "refractivity": {
+        "enabled": true,
+        "depth": 0.16,
+        "strength": 0.28
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.25
+      },
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.16
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

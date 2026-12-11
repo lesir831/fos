@@ -4,7 +4,7 @@ import Foundation
 
 /// Ultra-lean menu bar controller for the resident `FOS` daemon.
 ///
-/// Hosts ONLY the bare 36×36px template `NSStatusItem` button in the main daemon and spawns a
+/// Hosts ONLY the 18-point template `NSStatusItem` button in the main daemon and spawns a
 /// short-lived ephemeral `FOS --helper-status-menu` subprocess whenever the user clicks the icon.
 /// Because macOS 26/27 AppKit initializes `SwiftUI` + `AttributeGraph` + `AGXMetal` + `CoreSVG` +
 /// `CoreUI` (~11–12 MB permanent footprint) on the first `NSMenu` open inside a process, running
@@ -19,7 +19,7 @@ public final class OutOfProcessStatusBarController: NSObject, StatusBarControlli
     }
 
     public private(set) var statusItem: NSStatusItem?
-    public private(set) var isEnabled: Bool = true
+    public private(set) var isEnabled: Bool
     public private(set) var isAccessibilityTrusted: Bool = false
     public private(set) var activeDialog: OpenSaveDialogInfo?
     public private(set) var providerStatuses: [ProviderStatusSummary] = []
@@ -50,6 +50,7 @@ public final class OutOfProcessStatusBarController: NSObject, StatusBarControlli
         executableURLProvider: @escaping () -> URL? = FOSHelperExecutable.resolveExecutableURL
     ) {
         self.settings = settings
+        self.isEnabled = settings.isEnabled
         self.testDialogHelper = testDialogHelper
         self.folderSnapshotProvider = folderSnapshotProvider
         self.executableURLProvider = executableURLProvider
@@ -65,6 +66,13 @@ public final class OutOfProcessStatusBarController: NSObject, StatusBarControlli
                 testDialogHelper: testDialogHelper
             )
             fallback.delegate = delegate
+            fallback.update(
+                isEnabled: isEnabled,
+                isAccessibilityTrusted: isAccessibilityTrusted,
+                activeDialog: activeDialog,
+                providerStatuses: providerStatuses
+            )
+            fallback.updateOpenFolders(openFolders)
             fallback.setup()
             fallbackController = fallback
             statusItem = fallback.statusItem

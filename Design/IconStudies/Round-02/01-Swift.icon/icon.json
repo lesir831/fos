@@ -1,0 +1,81 @@
+{
+  "features": [
+    "refractivity"
+  ],
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.34510,0.43529,0.89804,1.00000",
+          "extended-srgb:0.15294,0.20000,0.54902,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.15686,0.18039,0.43922,1.00000",
+          "extended-srgb:0.06275,0.08627,0.18824,1.00000"
+        ]
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "Wing-light",
+      "layers": [
+        {
+          "name": "Wing-light",
+          "image-name": "Wing-light.png",
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "gray:1.00000,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.08
+      },
+      "refractivity": {
+        "enabled": true,
+        "strength": 0.16,
+        "depth": 0.09
+      }
+    },
+    {
+      "name": "Porcelain",
+      "layers": [
+        {
+          "name": "Porcelain",
+          "image-name": "Porcelain.png"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.19
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.04
+      },
+      "refractivity": {
+        "enabled": true,
+        "strength": 0.09,
+        "depth": 0.09
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}
