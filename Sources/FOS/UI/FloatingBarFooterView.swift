@@ -30,70 +30,94 @@ final class LayerIconView: NSView {
     }
 }
 
-// MARK: - Lightweight Manual-Layout Hint Item
+// MARK: - Pure CALayer Hint Item (Zero NSView, Zero NSTextField, Zero _NSViewLayoutAux)
 
 @MainActor
-private final class FooterHintItemView: NSView {
-    let keycap: FOSKeycapView
-    let captionLabel: NSTextField
+private final class FooterHintLayerItem {
+    let containerLayer = CALayer()
+    private let capLayer = CALayer()
+    private let keyTextLayer = CATextLayer()
+    private let captionTextLayer = CATextLayer()
+
+    let keyText: String
+    let caption: String
+    let capWidth: CGFloat
+    let capHeight: CGFloat = 17
+    let captionWidth: CGFloat
+    let captionHeight: CGFloat
+    let totalWidth: CGFloat
     private static let spacing: CGFloat = 5
+    private static let keyHeight: CGFloat = 12
+
+    var isHidden: Bool {
+        get { containerLayer.isHidden }
+        set { containerLayer.isHidden = newValue }
+    }
 
     init(keyText: String, caption: String) {
-        self.keycap = FOSKeycapView(text: keyText, size: .mini)
-        self.keycap.look = .flat
-        self.captionLabel = NSTextField(labelWithString: caption)
-        super.init(frame: .zero)
+        self.keyText = keyText
+        self.caption = caption
 
-        captionLabel.font = FOSTheme.footerHintFont
-        captionLabel.textColor = .tertiaryLabelColor
-        captionLabel.lineBreakMode = .byClipping
+        let keyFont = FOSKeycapView.Size.mini.font
+        let keyW = ceil(FOSTheme.measureTextWidth(keyText, font: keyFont))
+        self.capWidth = max(18, keyW + 9)
 
-        addSubview(keycap)
-        addSubview(captionLabel)
+        let capFont = FOSTheme.footerHintFont
+        self.captionWidth = ceil(FOSTheme.measureTextWidth(caption, font: capFont))
+        self.captionHeight = max(13, ceil(capFont.ascender - capFont.descender + capFont.leading))
+        self.totalWidth = capWidth + Self.spacing + captionWidth
+
+        capLayer.cornerRadius = 4.5
+        capLayer.cornerCurve = .continuous
+        capLayer.masksToBounds = true
+        containerLayer.addSublayer(capLayer)
+
+        keyTextLayer.contentsScale = 2.0
+        keyTextLayer.alignmentMode = .center
+        keyTextLayer.isWrapped = false
+        keyTextLayer.font = keyFont
+        keyTextLayer.fontSize = keyFont.pointSize
+        keyTextLayer.string = keyText
+        capLayer.addSublayer(keyTextLayer)
+
+        captionTextLayer.contentsScale = 2.0
+        captionTextLayer.alignmentMode = .left
+        captionTextLayer.isWrapped = false
+        captionTextLayer.font = capFont
+        captionTextLayer.fontSize = capFont.pointSize
+        captionTextLayer.string = caption
+        containerLayer.addSublayer(captionTextLayer)
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is unavailable")
-    }
-
-    override var intrinsicContentSize: NSSize {
-        let capSize = keycap.intrinsicContentSize
-        let lblSize = captionLabel.intrinsicContentSize
-        let lblW = lblSize.width == NSView.noIntrinsicMetric ? 0 : ceil(lblSize.width)
-        let lblH = lblSize.height == NSView.noIntrinsicMetric ? 14 : ceil(lblSize.height)
-        return NSSize(
-            width: ceil(capSize.width) + Self.spacing + lblW,
-            height: max(capSize.height, lblH)
-        )
-    }
-
-    override func layout() {
-        super.layout()
-        let h = bounds.height
-        let capSize = keycap.intrinsicContentSize
-        keycap.frame = NSRect(
+    func layout(originX: CGFloat, containerHeight: CGFloat) {
+        containerLayer.frame = CGRect(x: originX, y: 0, width: totalWidth, height: containerHeight)
+        let capY = ((containerHeight - capHeight) / 2.0).rounded()
+        capLayer.frame = CGRect(x: 0, y: capY, width: capWidth, height: capHeight)
+        keyTextLayer.frame = CGRect(
             x: 0,
-            y: ((h - capSize.height) / 2.0).rounded(),
-            width: ceil(capSize.width),
-            height: capSize.height
+            y: ((capHeight - Self.keyHeight) / 2.0).rounded(),
+            width: capWidth,
+            height: Self.keyHeight
         )
-        let lblSize = captionLabel.intrinsicContentSize
-        let lblW = ceil(lblSize.width)
-        let lblH = ceil(lblSize.height)
-        captionLabel.frame = NSRect(
-            x: keycap.frame.maxX + Self.spacing,
-            y: ((h - lblH) / 2.0).rounded(),
-            width: lblW,
-            height: lblH
+        captionTextLayer.frame = CGRect(
+            x: capWidth + Self.spacing,
+            y: ((containerHeight - captionHeight) / 2.0).rounded(),
+            width: captionWidth,
+            height: captionHeight
         )
+    }
+
+    func applyAppearance() {
+        capLayer.backgroundColor = FOSTheme.flatKeycapFillColor.cgColor
+        keyTextLayer.foregroundColor = NSColor.secondaryLabelColor.cgColor
+        captionTextLayer.foregroundColor = NSColor.tertiaryLabelColor.cgColor
     }
 }
 
 // MARK: - Floating Bar Footer View
 
-/// Persistent `34pt` footer (manual frame layout, zero Auto Layout constraints, zero SF Symbols,
-/// zero synchronous IconServices XPC on dialog appear).
+/// Persistent `34pt` footer built strictly with `CALayer` + `CATextLayer` (zero `NSTextField`,
+/// zero Auto Layout constraints, zero SF Symbols, zero synchronous IconServices XPC on dialog appear).
 @MainActor
 public final class FloatingBarFooterView: NSView {
     public private(set) var statusMessage: String?
@@ -104,38 +128,39 @@ public final class FloatingBarFooterView: NSView {
         statusMessage != nil
     }
 
-    var isHintsContainerHidden: Bool { restingContainer.isHidden }
-    var isToastContainerHidden: Bool { toastContainer.isHidden }
-    var toastText: String { toastLabel.stringValue }
+    var isHintsContainerHidden: Bool { restingLayer.isHidden }
+    var isToastContainerHidden: Bool { toastLayer.isHidden }
+    var toastText: String { statusMessage ?? "" }
     var toastTone: FOSStatusChipView.Tone { statusMessage == nil ? .neutral : (statusIsError ? .error : .accent) }
-    var isContextIconVisible: Bool { !contextIconView.isHidden && contextIconView.cgImage != nil }
-    var isFavoriteHintHidden: Bool { favoriteHintView.isHidden }
-    var isEnterHintHidden: Bool { enterHintView.isHidden }
-    var hostIconView: NSView { contextIconView }
-    var contextTextField: NSTextField { contextLabel }
-    var trailingHintsStack: NSView { hintsContainer }
+    var isContextIconVisible: Bool { !contextIconLayer.isHidden && cachedContextIconCGImage != nil }
+    var isFavoriteHintHidden: Bool { favoriteHintItem.isHidden }
+    var isEnterHintHidden: Bool { enterHintItem.isHidden }
+    var hostIconFrameInFooter: NSRect { contextIconLayer.frame }
+    var contextLabelFrameInFooter: NSRect { contextTextLayer.frame }
+    var trailingHintsFrameInFooter: NSRect { hintsLayer.frame }
 
-    private let restingContainer = NSView()
-    private let contextIconView = LayerIconView()
-    private let contextLabel = NSTextField(labelWithString: "")
-    private let hintsContainer = NSView()
-    private let enterHintView: FooterHintItemView
-    private let favoriteHintView: FooterHintItemView
-    private let escHintView: FooterHintItemView
+    private let restingLayer = CALayer()
+    private let contextIconLayer = CALayer()
+    private var cachedContextIconCGImage: CGImage?
+    private let contextTextLayer = CATextLayer()
+    private let hintsLayer = CALayer()
+    private let enterHintItem: FooterHintLayerItem
+    private let favoriteHintItem: FooterHintLayerItem
+    private let escHintItem: FooterHintLayerItem
     private var hasEntries: Bool = true
 
-    private let toastContainer = NSView()
-    private let toastIconView = LayerIconView()
-    private let toastLabel = NSTextField(labelWithString: "")
+    private let toastLayer = CALayer()
+    private let toastIconLayer = CALayer()
+    private let toastTextLayer = CATextLayer()
 
     private var currentDialog: OpenSaveDialogInfo?
     private var hostIconGeneration: UInt64 = 0
     private var transitionGeneration: UInt64 = 0
 
     public override init(frame frameRect: NSRect) {
-        self.enterHintView = FooterHintItemView(keyText: "↵", caption: "跳转")
-        self.favoriteHintView = FooterHintItemView(keyText: "⌘D", caption: "收藏")
-        self.escHintView = FooterHintItemView(keyText: "esc", caption: "关闭")
+        self.enterHintItem = FooterHintLayerItem(keyText: "↵", caption: "跳转")
+        self.favoriteHintItem = FooterHintLayerItem(keyText: "⌘D", caption: "收藏")
+        self.escHintItem = FooterHintLayerItem(keyText: "esc", caption: "关闭")
         super.init(frame: frameRect)
         setupView()
     }
@@ -158,9 +183,13 @@ public final class FloatingBarFooterView: NSView {
 
         guard let dialog else {
             dialogContextText = ""
-            contextLabel.stringValue = ""
-            contextIconView.cgImage = nil
-            contextIconView.isHidden = true
+            cachedContextIconCGImage = nil
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            contextTextLayer.string = ""
+            contextIconLayer.contents = nil
+            contextIconLayer.isHidden = true
+            CATransaction.commit()
             setAccessibilityLabel("快捷键提示")
             return
         }
@@ -176,26 +205,36 @@ public final class FloatingBarFooterView: NSView {
         } else {
             dialogContextText = kindText
         }
-        contextLabel.stringValue = dialogContextText
 
         let iconSide = FOSTheme.Metrics.footerContextIconSize
         let resolvedPID = dialog.hostAppPID ?? dialog.pid
+        let initialCG: CGImage?
+        var shouldResolveAsync = false
         if let cached = AppIconCache.shared.cachedHostIconCGImage(
             bundleID: dialog.appBundleID,
             pid: resolvedPID,
             side: iconSide
         ) {
-            contextIconView.cgImage = cached
-            contextIconView.isHidden = false
+            initialCG = cached
         } else {
             // Instant frame-0 monogram placeholder (<0.05ms, zero IconServices XPC),
             // upgraded asynchronously once the real app icon is rasterized off-main.
-            contextIconView.cgImage = AppIconCache.shared.placeholderHostIconCGImage(
+            initialCG = AppIconCache.shared.placeholderHostIconCGImage(
                 appName: dialog.appName,
                 side: iconSide
             )
-            contextIconView.isHidden = (contextIconView.cgImage == nil)
+            shouldResolveAsync = true
+        }
 
+        cachedContextIconCGImage = initialCG
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contextTextLayer.string = dialogContextText
+        contextIconLayer.contents = initialCG
+        contextIconLayer.isHidden = (initialCG == nil)
+        CATransaction.commit()
+
+        if shouldResolveAsync {
             AppIconCache.shared.resolveHostIconAsync(
                 bundleID: dialog.appBundleID,
                 pid: resolvedPID,
@@ -203,8 +242,12 @@ public final class FloatingBarFooterView: NSView {
             ) { [weak self] resolvedCG in
                 guard let self, self.hostIconGeneration == generation else { return }
                 if let resolvedCG {
-                    self.contextIconView.cgImage = resolvedCG
-                    self.contextIconView.isHidden = false
+                    self.cachedContextIconCGImage = resolvedCG
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    self.contextIconLayer.contents = resolvedCG
+                    self.contextIconLayer.isHidden = false
+                    CATransaction.commit()
                 }
             }
         }
@@ -216,7 +259,10 @@ public final class FloatingBarFooterView: NSView {
     public func setHasEntries(_ hasEntries: Bool) {
         guard self.hasEntries != hasEntries else { return }
         self.hasEntries = hasEntries
-        enterHintView.isHidden = !hasEntries
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        enterHintItem.isHidden = !hasEntries
+        CATransaction.commit()
         needsLayout = true
     }
 
@@ -228,16 +274,28 @@ public final class FloatingBarFooterView: NSView {
         statusMessage = resolvedMessage
         statusIsError = resolvedMessage != nil ? isError : false
 
-        toastLabel.stringValue = resolvedMessage ?? ""
-        toastContainer.setAccessibilityLabel(resolvedMessage)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        toastTextLayer.string = resolvedMessage ?? ""
+        CATransaction.commit()
+        if let resolvedMessage {
+            setAccessibilityLabel(resolvedMessage)
+        } else if !dialogContextText.isEmpty {
+            setAccessibilityLabel("当前对话框：\(dialogContextText)")
+        } else {
+            setAccessibilityLabel("快捷键提示")
+        }
         applyAppearance()
 
         let shouldShowToast = (resolvedMessage != nil)
         guard wasShowingToast != shouldShowToast else {
-            restingContainer.isHidden = shouldShowToast
-            restingContainer.alphaValue = shouldShowToast ? 0.0 : 1.0
-            toastContainer.isHidden = !shouldShowToast
-            toastContainer.alphaValue = shouldShowToast ? 1.0 : 0.0
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            restingLayer.isHidden = shouldShowToast
+            restingLayer.opacity = shouldShowToast ? 0.0 : 1.0
+            toastLayer.isHidden = !shouldShowToast
+            toastLayer.opacity = shouldShowToast ? 1.0 : 0.0
+            CATransaction.commit()
             return
         }
 
@@ -248,45 +306,60 @@ public final class FloatingBarFooterView: NSView {
         applyAppearance()
     }
 
+    func purgeTransientBackings() {
+        cachedContextIconCGImage = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contextIconLayer.contents = nil
+        contextTextLayer.string = nil
+        contextTextLayer.contents = nil
+        toastIconLayer.contents = nil
+        toastTextLayer.string = nil
+        toastTextLayer.contents = nil
+        CATransaction.commit()
+    }
+
     public override func layout() {
         super.layout()
         let w = bounds.width
         let h = bounds.height
         guard w > 0, h > 0 else { return }
 
-        restingContainer.frame = bounds
-        toastContainer.frame = bounds
-
         let inset = FOSTheme.Metrics.floatingContentInset
         let iconSide = FOSTheme.Metrics.footerContextIconSize
         let iconCenterX = FOSTheme.Metrics.floatingIconColumnCenterX
         let textLeading = FOSTheme.Metrics.floatingTextColumnLeading
-        // Shift vertical center -1pt upward inside 34pt footer (minY >= 7pt above 16pt corners).
-        let centerY = h / 2.0 - 1.0
+        // Shift vertical center +1pt upward in bottom-up AppKit coordinates inside 34pt footer
+        // (matching legacy Auto Layout `-1` top-down offset; keeps minY >= 8pt above 16pt corners).
+        let centerY = h / 2.0 + 1.0
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        restingLayer.frame = bounds
+        toastLayer.frame = bounds
 
         // Tuck away the lowest-priority hint on narrow bars or when empty.
         let hideFavoriteHint = w < 440 || !hasEntries
-        if favoriteHintView.isHidden != hideFavoriteHint {
-            favoriteHintView.isHidden = hideFavoriteHint
+        if favoriteHintItem.isHidden != hideFavoriteHint {
+            favoriteHintItem.isHidden = hideFavoriteHint
         }
-        enterHintView.isHidden = !hasEntries
+        enterHintItem.isHidden = !hasEntries
 
-        // Layout visible trailing hints right-to-left inside hintsContainer.
-        let visibleHints = [enterHintView, favoriteHintView, escHintView].filter { !$0.isHidden }
+        // Layout visible trailing hints left-to-right inside hintsLayer.
+        let visibleHints = [enterHintItem, favoriteHintItem, escHintItem].filter { !$0.isHidden }
         let hintSpacing: CGFloat = 12
         var totalHintsWidth: CGFloat = 0
-        var maxHintHeight: CGFloat = 17
+        let maxHintHeight: CGFloat = 17
         for (idx, item) in visibleHints.enumerated() {
-            let sz = item.intrinsicContentSize
-            totalHintsWidth += sz.width
+            totalHintsWidth += item.totalWidth
             if idx < visibleHints.count - 1 {
                 totalHintsWidth += hintSpacing
             }
-            maxHintHeight = max(maxHintHeight, sz.height)
         }
         let hintsOriginY = max(7.0, (centerY - maxHintHeight / 2.0).rounded())
         let hintsOriginX = max(textLeading + 40, w - inset - totalHintsWidth)
-        hintsContainer.frame = NSRect(
+        hintsLayer.frame = CGRect(
             x: hintsOriginX,
             y: hintsOriginY,
             width: totalHintsWidth,
@@ -294,54 +367,49 @@ public final class FloatingBarFooterView: NSView {
         )
         var cursorX: CGFloat = 0
         for item in visibleHints {
-            let sz = item.intrinsicContentSize
-            item.frame = NSRect(
-                x: cursorX,
-                y: ((maxHintHeight - sz.height) / 2.0).rounded(),
-                width: sz.width,
-                height: sz.height
-            )
-            cursorX += sz.width + hintSpacing
+            item.layout(originX: cursorX, containerHeight: maxHintHeight)
+            cursorX += item.totalWidth + hintSpacing
         }
 
         // Host app icon (16×16pt, centerX = 28pt)
-        contextIconView.frame = NSRect(
+        contextIconLayer.frame = CGRect(
             x: (iconCenterX - iconSide / 2.0).rounded(),
             y: max(7.0, (centerY - iconSide / 2.0).rounded()),
             width: iconSide,
             height: iconSide
         )
 
-        // Context label (visual leading X = 48pt)
-        let leftInset = contextLabel.alignmentRectInsets.left
-        let ctxHeight = ceil(contextLabel.intrinsicContentSize.height)
-        let ctxX = textLeading - leftInset
-        let ctxMaxX = max(ctxX + 20, hintsContainer.frame.minX - 12 + contextLabel.alignmentRectInsets.right)
-        contextLabel.frame = NSRect(
-            x: ctxX,
+        // Context label (visual leading X = 48pt directly, clamped tightly to measured width)
+        let captionFont = FOSTheme.Typography.quietCaption
+        let ctxHeight = max(14, ceil(captionFont.ascender - captionFont.descender + captionFont.leading))
+        let ctxMaxW = max(20, hintsLayer.frame.minX - 12 - textLeading)
+        let ctxMeasuredW = ceil(FOSTheme.measureTextWidth(dialogContextText, font: captionFont)) + 4
+        contextTextLayer.frame = CGRect(
+            x: textLeading,
             y: max(7.0, (centerY - ctxHeight / 2.0).rounded()),
-            width: ctxMaxX - ctxX,
+            width: dialogContextText.isEmpty ? 0 : min(ctxMaxW, ctxMeasuredW),
             height: ctxHeight
         )
 
-        // Toast container subviews
+        // Toast container layers (0 width when hidden/empty so zero backing bitmap is allocated)
         let toastIconSide: CGFloat = 14
-        toastIconView.frame = NSRect(
+        toastIconLayer.frame = CGRect(
             x: (iconCenterX - toastIconSide / 2.0).rounded(),
             y: max(7.0, (centerY - toastIconSide / 2.0).rounded()),
             width: toastIconSide,
             height: toastIconSide
         )
-        let toastLeftInset = toastLabel.alignmentRectInsets.left
-        let toastHeight = ceil(toastLabel.intrinsicContentSize.height)
-        let toastX = textLeading - toastLeftInset
-        let toastMaxX = max(toastX + 20, w - inset + toastLabel.alignmentRectInsets.right)
-        toastLabel.frame = NSRect(
-            x: toastX,
-            y: max(7.0, (centerY - toastHeight / 2.0).rounded()),
-            width: toastMaxX - toastX,
-            height: toastHeight
+        let toastMaxW = max(20, w - inset - textLeading)
+        let activeToast = statusMessage ?? ""
+        let toastMeasuredW = activeToast.isEmpty ? 0 : (ceil(FOSTheme.measureTextWidth(activeToast, font: captionFont)) + 4)
+        toastTextLayer.frame = CGRect(
+            x: textLeading,
+            y: max(7.0, (centerY - ctxHeight / 2.0).rounded()),
+            width: min(toastMaxW, toastMeasuredW),
+            height: ctxHeight
         )
+
+        CATransaction.commit()
     }
 
     public override func viewDidChangeEffectiveAppearance() {
@@ -352,38 +420,44 @@ public final class FloatingBarFooterView: NSView {
     // MARK: Setup
 
     private func setupView() {
+        wantsLayer = true
         setAccessibilityRole(.group)
         setAccessibilityLabel("快捷键提示")
 
-        toastContainer.isHidden = true
-        toastContainer.alphaValue = 0.0
-        toastContainer.setAccessibilityElement(true)
-        toastContainer.setAccessibilityRole(.staticText)
+        toastLayer.isHidden = true
+        toastLayer.opacity = 0.0
 
-        contextIconView.isHidden = true
-        contextIconView.setAccessibilityElement(false)
+        contextIconLayer.contentsGravity = .resizeAspect
+        contextIconLayer.contentsScale = 2.0
+        contextIconLayer.isHidden = true
+        restingLayer.addSublayer(contextIconLayer)
 
-        contextLabel.font = FOSTheme.Typography.quietCaption
-        contextLabel.lineBreakMode = .byTruncatingTail
+        let captionFont = FOSTheme.Typography.quietCaption
+        contextTextLayer.contentsScale = 2.0
+        contextTextLayer.isWrapped = false
+        contextTextLayer.truncationMode = .end
+        contextTextLayer.font = captionFont
+        contextTextLayer.fontSize = captionFont.pointSize
+        restingLayer.addSublayer(contextTextLayer)
 
-        hintsContainer.addSubview(enterHintView)
-        hintsContainer.addSubview(favoriteHintView)
-        hintsContainer.addSubview(escHintView)
+        hintsLayer.addSublayer(enterHintItem.containerLayer)
+        hintsLayer.addSublayer(favoriteHintItem.containerLayer)
+        hintsLayer.addSublayer(escHintItem.containerLayer)
+        restingLayer.addSublayer(hintsLayer)
 
-        restingContainer.addSubview(contextIconView)
-        restingContainer.addSubview(contextLabel)
-        restingContainer.addSubview(hintsContainer)
+        toastIconLayer.contentsGravity = .resizeAspect
+        toastIconLayer.contentsScale = 2.0
+        toastLayer.addSublayer(toastIconLayer)
 
-        toastIconView.setAccessibilityElement(false)
+        toastTextLayer.contentsScale = 2.0
+        toastTextLayer.isWrapped = false
+        toastTextLayer.truncationMode = .end
+        toastTextLayer.font = captionFont
+        toastTextLayer.fontSize = captionFont.pointSize
+        toastLayer.addSublayer(toastTextLayer)
 
-        toastLabel.font = FOSTheme.Typography.quietCaption
-        toastLabel.lineBreakMode = .byTruncatingTail
-
-        toastContainer.addSubview(toastIconView)
-        toastContainer.addSubview(toastLabel)
-
-        addSubview(restingContainer)
-        addSubview(toastContainer)
+        layer?.addSublayer(restingLayer)
+        layer?.addSublayer(toastLayer)
 
         applyAppearance()
     }
@@ -394,57 +468,73 @@ public final class FloatingBarFooterView: NSView {
         let duration = FOSTheme.Motion.duration(FOSTheme.Motion.toastTransitionDuration)
 
         if duration <= 0 {
-            restingContainer.isHidden = showToast
-            restingContainer.alphaValue = showToast ? 0.0 : 1.0
-            toastContainer.isHidden = !showToast
-            toastContainer.alphaValue = showToast ? 1.0 : 0.0
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            restingLayer.isHidden = showToast
+            restingLayer.opacity = showToast ? 0.0 : 1.0
+            toastLayer.isHidden = !showToast
+            toastLayer.opacity = showToast ? 1.0 : 0.0
+            CATransaction.commit()
             return
         }
 
-        restingContainer.isHidden = false
-        toastContainer.isHidden = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        restingLayer.isHidden = false
+        toastLayer.isHidden = false
+        CATransaction.commit()
 
-        crossFade(restingContainer, to: showToast ? 0.0 : 1.0, duration: duration)
-        crossFade(toastContainer, to: showToast ? 1.0 : 0.0, duration: duration)
+        crossFade(restingLayer, to: showToast ? 0.0 : 1.0, duration: duration)
+        crossFade(toastLayer, to: showToast ? 1.0 : 0.0, duration: duration)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.transitionGeneration == generation else { return }
-                self.restingContainer.isHidden = showToast
-                self.toastContainer.isHidden = !showToast
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.restingLayer.isHidden = showToast
+                self.toastLayer.isHidden = !showToast
+                CATransaction.commit()
             }
         }
     }
 
-    private func crossFade(_ view: NSView, to target: CGFloat, duration: TimeInterval) {
-        view.wantsLayer = true
-        let from = view.layer?.presentation()?.opacity ?? Float(view.alphaValue)
-        view.alphaValue = target
-        guard let layer = view.layer else { return }
+    private func crossFade(_ targetLayer: CALayer, to target: Float, duration: TimeInterval) {
+        let from = targetLayer.presentation()?.opacity ?? targetLayer.opacity
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        targetLayer.opacity = target
+        CATransaction.commit()
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = from
-        fade.toValue = Float(target)
+        fade.toValue = target
         fade.duration = duration
         fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        layer.add(fade, forKey: "fosFooterCrossFade")
+        targetLayer.add(fade, forKey: "fosFooterCrossFade")
     }
 
     private func applyAppearance() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            contextLabel.textColor = .secondaryLabelColor
+            contextTextLayer.foregroundColor = NSColor.secondaryLabelColor.cgColor
+            enterHintItem.applyAppearance()
+            favoriteHintItem.applyAppearance()
+            escHintItem.applyAppearance()
             if statusIsError {
-                toastIconView.cgImage = FOSVectorGlyph.warningTriangle.cgImage(
+                toastIconLayer.contents = FOSVectorGlyph.warningTriangle.cgImage(
                     size: 14,
                     tintColor: FOSTheme.errorAccentColor
                 )
-                toastLabel.textColor = .labelColor
+                toastTextLayer.foregroundColor = NSColor.labelColor.cgColor
             } else {
-                toastIconView.cgImage = FOSVectorGlyph.arrowForwardCircle.cgImage(
+                toastIconLayer.contents = FOSVectorGlyph.arrowForwardCircle.cgImage(
                     size: 14,
                     tintColor: FOSTheme.matchEmphasisColor
                 )
-                toastLabel.textColor = .secondaryLabelColor
+                toastTextLayer.foregroundColor = NSColor.secondaryLabelColor.cgColor
             }
         }
+        CATransaction.commit()
     }
 }

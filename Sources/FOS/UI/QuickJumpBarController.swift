@@ -80,25 +80,27 @@ public final class QuickJumpBarController: QuickJumpBarControlling {
     /// dialog open hits the ~2–5 ms warm presentation path.
     public func prewarmOffscreen() {
         guard !isPanelLoaded else { return }
-        let (panel, viewController) = ensurePanelLoaded()
+        // Do NOT replay `allEntries` during launch pre-warm: binding folder rows triggers
+        // `FolderIconCache.resolveIconAsync` -> `NSWorkspace.icon(forFile:)` (IconServices ~3.7 MB)
+        // before any Open/Save dialog has appeared. Real entries bind immediately on first `show()`.
+        let (panel, viewController) = ensurePanelLoaded(replayEntries: false)
         let rowsToWarm = settings.maxVisibleRows
         viewController.setMaxVisibleRows(rowsToWarm)
         viewController.resultsListView.prewarmPool(count: rowsToWarm)
         let offscreenFrame = CGRect(x: -10_000, y: -10_000, width: 600, height: 280)
         panel.setFrame(offscreenFrame, display: false, animate: false)
         viewController.layoutSubviews()
-        // Intentionally avoid touching `NSWorkspace.shared.icon(forFile:)` during launch pre-warm:
-        // IconServices adds ~3.7 MB dirty footprint; frame-0 renders immediately via pure-CG vector
-        // placeholders and resolves real custom/app icons asynchronously on the first dialog show.
     }
 
-    /// Trims transient icon caches and returns freed malloc pages to macOS while keeping the lean
-    /// floating panel warm for instant ~2–5 ms re-show.
+    /// Trims transient icon caches, releases any idle field editor undo/text buffers, and returns
+    /// freed malloc pages to macOS while keeping the lean floating panel warm for ~2–5 ms re-show.
     public func performIdleMaintenance() {
         idleMaintenanceTimer?.invalidate()
         idleMaintenanceTimer = nil
         guard !isVisible else { return }
 
+        _viewController?.purgeTransientLayerBackings()
+        CATransaction.flush()
         FolderIconCache.shared.trimToIdleLimit(16)
         AppIconCache.shared.trimToIdleLimit(maxHostEntries: 8)
         malloc_zone_pressure_relief(nil, 0)
@@ -130,7 +132,7 @@ public final class QuickJumpBarController: QuickJumpBarControlling {
         malloc_zone_pressure_relief(nil, 0)
     }
 
-    private func ensurePanelLoaded() -> (panel: FloatingBarPanel, viewController: FloatingBarViewController) {
+    private func ensurePanelLoaded(replayEntries: Bool = true) -> (panel: FloatingBarPanel, viewController: FloatingBarViewController) {
         if let existingPanel = _panel, let existingVC = _viewController {
             return (existingPanel, existingVC)
         }
@@ -148,16 +150,18 @@ public final class QuickJumpBarController: QuickJumpBarControlling {
         vc.setMaxVisibleRows(settings.maxVisibleRows)
         vc.setActiveSourceFilter(activeSourceFilter)
         vc.setQueryText(currentQuery)
-        vc.updateFavoritePaths(favoritePaths, allEntries: allEntries)
         vc.setLoading(pendingLoading)
         vc.setStatusMessage(pendingStatusMessage, isError: pendingStatusIsError)
-        vc.updateDialogContext(currentDialog)
-        if !allEntries.isEmpty || !displayedEntries.isEmpty {
-            vc.updateEntries(
-                displayed: displayedEntries,
-                allEntries: allEntries,
-                selectedIndex: selectedIndex
-            )
+        if replayEntries {
+            vc.updateFavoritePaths(favoritePaths, allEntries: allEntries)
+            vc.updateDialogContext(currentDialog)
+            if !allEntries.isEmpty || !displayedEntries.isEmpty {
+                vc.updateEntries(
+                    displayed: displayedEntries,
+                    allEntries: allEntries,
+                    selectedIndex: selectedIndex
+                )
+            }
         }
 
         return (newPanel, vc)

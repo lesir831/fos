@@ -572,13 +572,11 @@ final class UIBuilderTests: XCTestCase {
         controller.show(attachedTo: makeDialog(), entries: makeSampleEntries(), query: "hello")
         controller.focusSearchField()
 
-        guard let editor = controller.viewController.searchField.currentEditor() as? NSTextView else {
-            XCTFail("Expected active field editor after focusSearchField()")
-            return
-        }
+        let searchInput = controller.viewController.searchField
+        XCTAssertTrue(controller.panel.firstResponder === searchInput, "Expected QuickJumpSearchField to be first responder after focusSearchField()")
 
         // Collapse selection to end, then dispatch Cmd+A through performKeyEquivalent (non-activating panel path).
-        editor.selectedRange = NSRange(location: 5, length: 0)
+        searchInput.selectionRange = NSRange(location: 5, length: 0)
         if let cmdA = NSEvent.keyEvent(
             with: .keyDown,
             location: .zero,
@@ -592,7 +590,7 @@ final class UIBuilderTests: XCTestCase {
             keyCode: UInt16(kVK_ANSI_A)
         ) {
             XCTAssertTrue(controller.panel.performKeyEquivalent(with: cmdA))
-            XCTAssertEqual(editor.selectedRange, NSRange(location: 0, length: 5))
+            XCTAssertEqual(searchInput.selectionRange, NSRange(location: 0, length: 5))
         } else {
             XCTFail("Failed to construct synthetic Cmd+A NSEvent")
         }
@@ -639,8 +637,8 @@ final class UIBuilderTests: XCTestCase {
         }
         defer { controller.panel.onKeyDown = originalHandler }
 
-        editor.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
-        XCTAssertTrue(editor.hasMarkedText())
+        searchInput.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(searchInput.hasMarkedText())
 
         if let returnEvent = NSEvent.keyEvent(
             with: .keyDown,
@@ -675,15 +673,19 @@ final class UIBuilderTests: XCTestCase {
 
         controller.show(attachedTo: makeDialog(), entries: makeSampleEntries(), query: "fos")
         controller.focusSearchField()
-        if let editor = searchField.currentEditor() as? NSTextView {
-            XCTAssertFalse(editor.drawsBackground)
-            XCTAssertEqual(editor.backgroundColor, .clear)
-        }
+        XCTAssertNil(controller.panel.fieldEditor(false, for: searchField))
+        XCTAssertFalse(searchField.drawsBackground)
+        XCTAssertEqual(searchField.backgroundColor, .clear)
 
         // Toggle Light <-> Dark appearance live and verify glass surface border color adapts cleanly.
         func resolveBorderColor(in rootView: NSView) -> CGColor? {
             if let direct = rootView.layer?.borderColor, (rootView.layer?.borderWidth ?? 0) > 0 {
                 return direct
+            }
+            for sublayer in rootView.layer?.sublayers ?? [] {
+                if let color = sublayer.borderColor, sublayer.borderWidth > 0 {
+                    return color
+                }
             }
             for subview in rootView.subviews {
                 if let color = subview.layer?.borderColor, (subview.layer?.borderWidth ?? 0) > 0 {

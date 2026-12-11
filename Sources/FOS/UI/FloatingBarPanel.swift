@@ -2,88 +2,6 @@ import AppKit
 import Carbon.HIToolbox
 import Foundation
 
-// MARK: - Transparent Field Editor
-
-/// Dedicated field editor for `QuickJumpSearchField` that guarantees a 100% transparent background
-/// in both Light Mode and Dark Mode (eliminating AppKit's opaque dark rect behind typed search text).
-@MainActor
-final class TransparentFieldEditor: NSTextView {
-    override var drawsBackground: Bool {
-        get { false }
-        set { super.drawsBackground = false }
-    }
-
-    override var backgroundColor: NSColor {
-        get { .clear }
-        set { super.backgroundColor = .clear }
-    }
-
-    override func drawBackground(in rect: NSRect) {
-        // Intentionally no-op so AppKit never paints an opaque box behind search glyphs.
-    }
-
-    override func viewDidMoveToSuperview() {
-        super.viewDidMoveToSuperview()
-        clearEnclosingClipViews()
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        clearEnclosingClipViews()
-    }
-
-    override func layout() {
-        super.layout()
-        clearEnclosingClipViews()
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        configureTransparency()
-        clearEnclosingClipViews()
-    }
-
-    func configureTransparency() {
-        isFieldEditor = true
-        super.drawsBackground = false
-        super.backgroundColor = .clear
-        insertionPointColor = .controlAccentColor
-        if wantsLayer {
-            layer?.backgroundColor = NSColor.clear.cgColor
-        }
-    }
-
-    func clearEnclosingClipViews() {
-        var ancestor = superview
-        var depth = 0
-        while let current = ancestor, depth < 4 {
-            if let clipView = current as? NSClipView {
-                if clipView.drawsBackground {
-                    clipView.drawsBackground = false
-                }
-                if clipView.backgroundColor != .clear {
-                    clipView.backgroundColor = .clear
-                }
-                if clipView.wantsLayer {
-                    clipView.layer?.backgroundColor = NSColor.clear.cgColor
-                }
-            } else if let scrollView = current as? NSScrollView {
-                if scrollView.drawsBackground {
-                    scrollView.drawsBackground = false
-                }
-                if scrollView.backgroundColor != .clear {
-                    scrollView.backgroundColor = .clear
-                }
-            }
-            if current is QuickJumpSearchField {
-                break
-            }
-            ancestor = current.superview
-            depth += 1
-        }
-    }
-}
-
 // MARK: - Floating Bar Panel
 
 /// Borderless, non-activating floating `NSPanel` anchored below active Open/Save dialogs.
@@ -93,6 +11,9 @@ final class TransparentFieldEditor: NSTextView {
 /// floating over the Dock (`20`), Menu Bar (`24`), Control Center / Status Bar (`25`), or system
 /// pop-up menus (`101`). Never steals focus unless the user interacts with the search field or
 /// invokes the activation hotkey.
+///
+/// Paired with the zero-TextKit `QuickJumpSearchField` (`NSView + NSTextInputClient`) so focusing
+/// and typing in search never allocates `NSTextView`, TextKit 1/2, or WritingTools (~2.8 MB saved).
 @MainActor
 public final class FloatingBarPanel: NSPanel {
     /// Lowest window level that stays cleanly above both normal (`0`) and modal (`8`)
@@ -102,8 +23,6 @@ public final class FloatingBarPanel: NSPanel {
 
     /// Intercepts `keyDown` events before dispatch (returning `true` marks the event handled).
     public var onKeyDown: ((NSEvent) -> Bool)?
-
-    private var searchFieldEditor: TransparentFieldEditor?
 
     public init(contentRect: CGRect = CGRect(x: 0, y: 0, width: 600, height: 280)) {
         super.init(
@@ -137,20 +56,6 @@ public final class FloatingBarPanel: NSPanel {
 
     public override var canBecomeMain: Bool {
         false
-    }
-
-    public override func fieldEditor(_ createFlag: Bool, for object: Any?) -> NSText? {
-        if object is QuickJumpSearchField {
-            if searchFieldEditor == nil {
-                guard createFlag else { return nil }
-                let editor = TransparentFieldEditor(frame: .zero)
-                editor.configureTransparency()
-                searchFieldEditor = editor
-            }
-            searchFieldEditor?.configureTransparency()
-            return searchFieldEditor
-        }
-        return super.fieldEditor(createFlag, for: object)
     }
 
     public override func sendEvent(_ event: NSEvent) {
@@ -202,22 +107,53 @@ public final class FloatingBarPanel: NSPanel {
 
     /// Respects active CJK / dead-key IME composition before intercepting non-Command navigation keys.
     func shouldInterceptNavigationKey(_ event: NSEvent) -> Bool {
-        let isComposingIME = (firstResponder as? NSTextView)?.hasMarkedText() ?? false
+        let isComposingIME = (firstResponder as? any NSTextInputClient)?.hasMarkedText() ?? false
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let isCommandShortcut = flags.contains(.command)
         return !isComposingIME || isCommandShortcut
     }
 
-    /// Handles standard text editing shortcuts (`⌘A/C/V/X/Z` and `⇧⌘Z`) when the search field editor
-    /// is focused inside this non-activating panel (where `NSApp.mainMenu` may not intercept equivalents).
+    /// Handles standard text editing shortcuts (`⌘A/C/V/X/Z` and `⇧⌘Z`) when the search input
+    /// is focused inside this non-activating panel (where `NSApp.mainMenu` is intentionally `nil`).
     private func handleStandardTextEditShortcut(_ event: NSEvent) -> Bool {
-        guard event.type == .keyDown, let textResponder = firstResponder as? NSText else {
-            return false
-        }
+        guard event.type == .keyDown else { return false }
 
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let key = event.charactersIgnoringModifiers?.lowercased()
         let keyCode = Int(event.keyCode)
+
+        if let searchField = firstResponder as? QuickJumpSearchField {
+            if flags == .command {
+                if key == "a" || keyCode == kVK_ANSI_A {
+                    searchField.selectAll(self)
+                    return true
+                }
+                if key == "c" || keyCode == kVK_ANSI_C {
+                    searchField.copy(self)
+                    return true
+                }
+                if key == "v" || keyCode == kVK_ANSI_V {
+                    searchField.paste(self)
+                    return true
+                }
+                if key == "x" || keyCode == kVK_ANSI_X {
+                    searchField.cut(self)
+                    return true
+                }
+                if key == "z" || keyCode == kVK_ANSI_Z {
+                    searchField.undo()
+                    return true
+                }
+            } else if flags == [.command, .shift] && (key == "z" || keyCode == kVK_ANSI_Z) {
+                searchField.redo()
+                return true
+            }
+            return false
+        }
+
+        guard let textResponder = firstResponder as? NSText else {
+            return false
+        }
 
         if flags == .command {
             if key == "a" || keyCode == kVK_ANSI_A {

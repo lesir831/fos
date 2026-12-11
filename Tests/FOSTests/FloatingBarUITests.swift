@@ -115,58 +115,40 @@ final class FloatingBarUITests: XCTestCase {
         )
     }
 
-    // MARK: - 1. TransparentFieldEditor (P0 Dark Mode Search Box Fix)
+    // MARK: - 1. Transparent Zero-TextKit Search Input (P0 Dark Mode Search Box Fix)
 
     func testTransparentFieldEditorEliminatesOpaqueBackgroundInLightAndDarkMode() {
         let controller = makeController()
         defer { controller.hide() }
 
         let searchField = controller.viewController.searchField
-        XCTAssertTrue(searchField is QuickJumpSearchField)
         XCTAssertFalse(searchField.isBordered)
         XCTAssertFalse(searchField.isBezeled)
         XCTAssertFalse(searchField.drawsBackground)
         XCTAssertEqual(searchField.backgroundColor, .clear)
         XCTAssertEqual(searchField.focusRingType, .none)
         XCTAssertEqual(searchField.identifier, NSUserInterfaceItemIdentifier("FOSQuickJumpSearchField"))
-
-        // Before first creation, createFlag == false returns nil.
         XCTAssertNil(controller.panel.fieldEditor(false, for: searchField))
 
-        // Requesting editor with createFlag == true returns TransparentFieldEditor.
-        let editor = controller.panel.fieldEditor(true, for: searchField) as? TransparentFieldEditor
-        XCTAssertNotNil(editor)
-        XCTAssertEqual(editor?.drawsBackground, false)
-        XCTAssertEqual(editor?.backgroundColor, .clear)
-
-        // Defense-in-depth: mutating drawsBackground/backgroundColor cannot re-enable opaque fill.
-        editor?.drawsBackground = true
-        editor?.backgroundColor = .black
-        XCTAssertEqual(editor?.drawsBackground, false)
-        XCTAssertEqual(editor?.backgroundColor, .clear)
-
-        // Focus search field in Dark Mode and verify live field editor and enclosing clip view.
+        // Focus search field in Dark Mode and verify zero NSTextView field editor is created and
+        // background remains strictly transparent.
         controller.panel.appearance = NSAppearance(named: .darkAqua)
         controller.show(attachedTo: makeDialog(), entries: makeEntries(), query: "fos")
         controller.focusSearchField()
         controller.panel.layoutIfNeeded()
 
-        guard let activeEditor = searchField.currentEditor() as? TransparentFieldEditor else {
-            XCTFail("Expected QuickJumpSearchField to use TransparentFieldEditor when focused")
-            return
-        }
-        XCTAssertFalse(activeEditor.drawsBackground)
-        XCTAssertEqual(activeEditor.backgroundColor, .clear)
-        if let clipView = activeEditor.superview as? NSClipView {
-            XCTAssertFalse(clipView.drawsBackground)
-            XCTAssertEqual(clipView.backgroundColor, .clear)
-        }
+        XCTAssertTrue(controller.panel.firstResponder === searchField)
+        XCTAssertNil(controller.panel.fieldEditor(false, for: searchField))
+        XCTAssertFalse(searchField.drawsBackground)
+        XCTAssertEqual(searchField.backgroundColor, .clear)
+        XCTAssertEqual(searchField.layer?.backgroundColor?.alpha ?? 0, 0, accuracy: 0.001)
 
         // Toggle to Light Mode and ensure transparency persists.
         controller.panel.appearance = NSAppearance(named: .aqua)
-        activeEditor.viewDidChangeEffectiveAppearance()
-        XCTAssertFalse(activeEditor.drawsBackground)
-        XCTAssertEqual(activeEditor.backgroundColor, .clear)
+        searchField.viewDidChangeEffectiveAppearance()
+        XCTAssertFalse(searchField.drawsBackground)
+        XCTAssertEqual(searchField.backgroundColor, .clear)
+        XCTAssertEqual(searchField.layer?.backgroundColor?.alpha ?? 0, 0, accuracy: 0.001)
     }
 
     // MARK: - 2. Quiet Fuzzy Highlight (accent semibold glyphs, no box, no underline, any selection state)
@@ -487,16 +469,14 @@ final class FloatingBarUITests: XCTestCase {
 
         // IME guard blocks non-Command navigation while marked text is active, but permits Command shortcuts.
         controller.focusSearchField()
-        guard let editor = controller.viewController.searchField.currentEditor() as? TransparentFieldEditor else {
-            XCTFail("Expected TransparentFieldEditor")
-            return
-        }
-        editor.setMarkedText(
+        let searchInput = controller.viewController.searchField
+        XCTAssertTrue(controller.panel.firstResponder === searchInput)
+        searchInput.setMarkedText(
             "wen",
             selectedRange: NSRange(location: 3, length: 0),
             replacementRange: NSRange(location: NSNotFound, length: 0)
         )
-        XCTAssertTrue(editor.hasMarkedText())
+        XCTAssertTrue(searchInput.hasMarkedText())
 
         if let downArrow = NSEvent.keyEvent(
             with: .keyDown,
@@ -529,10 +509,10 @@ final class FloatingBarUITests: XCTestCase {
         }
 
         // Standard edit shortcuts (⌘A / ⌘Z / ⇧⌘Z) route through performKeyEquivalent cleanly.
-        editor.unmarkText()
-        let totalLength = editor.string.utf16.count
+        searchInput.unmarkText()
+        let totalLength = searchInput.string.utf16.count
         XCTAssertEqual(totalLength, 6) // "fos" + committed "wen"
-        editor.selectedRange = NSRange(location: 0, length: 0)
+        searchInput.selectionRange = NSRange(location: 0, length: 0)
         if let cmdA = NSEvent.keyEvent(
             with: .keyDown,
             location: .zero,
@@ -546,7 +526,7 @@ final class FloatingBarUITests: XCTestCase {
             keyCode: UInt16(kVK_ANSI_A)
         ) {
             XCTAssertTrue(controller.panel.performKeyEquivalent(with: cmdA))
-            XCTAssertEqual(editor.selectedRange, NSRange(location: 0, length: totalLength))
+            XCTAssertEqual(searchInput.selectionRange, NSRange(location: 0, length: totalLength))
         }
     }
 
@@ -576,11 +556,12 @@ final class FloatingBarUITests: XCTestCase {
                     controller.viewController.emptyStateView,
                     context: "emptyState width=\(width) appearance=\(appearanceName.rawValue)"
                 )
-                let titleLabel = controller.viewController.emptyTitleLabel
+                let emptyFrame = controller.viewController.emptyTitleFrame
+                let emptyIntrinsicW = controller.viewController.emptyTitleIntrinsicWidth
                 XCTAssertGreaterThanOrEqual(
-                    titleLabel.frame.width,
-                    titleLabel.intrinsicContentSize.width - 1.0,
-                    "Empty state title truncated at width \(width): \(titleLabel.frame.width) < \(titleLabel.intrinsicContentSize.width)"
+                    emptyFrame.width,
+                    emptyIntrinsicW - 1.0,
+                    "Empty state title truncated at width \(width): \(emptyFrame.width) < \(emptyIntrinsicW)"
                 )
                 XCTAssertFalse(controller.viewController.emptyActionButton.isHidden)
                 // Row-dependent hints step aside when there is nothing to act on.
@@ -591,8 +572,8 @@ final class FloatingBarUITests: XCTestCase {
                 controller.updateQuery("missing", notifyDelegate: false)
                 controller.panel.layoutIfNeeded()
                 XCTAssertGreaterThanOrEqual(
-                    titleLabel.frame.width,
-                    titleLabel.intrinsicContentSize.width - 1.0
+                    controller.viewController.emptyTitleFrame.width,
+                    controller.viewController.emptyTitleIntrinsicWidth - 1.0
                 )
                 assertOwnedSubtreeUnambiguous(
                     controller.viewController.emptyStateView,
@@ -681,11 +662,14 @@ final class FloatingBarUITests: XCTestCase {
         XCTAssertEqual(surface.layer?.cornerCurve, .continuous)
         XCTAssertEqual(surface.edgeBorderWidth, 0.5)
 
-        // Client content stays between the glaze and the hairline edge.
+        // Client content sits above the backdrop while the CALayer hairline edge floats above all content.
         let content = NSView()
         surface.addSubview(content)
-        XCTAssertEqual(surface.subviews.last.map { ($0.layer?.borderWidth ?? 0) > 0 }, true)
-        XCTAssertLessThan(surface.subviews.firstIndex(of: content) ?? 0, surface.subviews.count - 1)
+        XCTAssertGreaterThan(surface.subviews.firstIndex(of: content) ?? 0, 0)
+        XCTAssertTrue(
+            surface.layer?.sublayers?.contains(where: { $0.borderWidth > 0 && $0.zPosition > 0 }) ?? false,
+            "Hairline edge CALayer must float above client content via positive zPosition"
+        )
 
         // Glaze reads near-white in Light and deep graphite in Dark (never mid-grey) even unblurred.
         func glazeComponents(_ name: NSAppearance.Name) -> (luma: CGFloat, alpha: CGFloat) {
@@ -865,7 +849,7 @@ final class FloatingBarUITests: XCTestCase {
 
         // Header coordinates in rootView
         let header = vc.headerView
-        let headerMagnifierInRoot = header.searchIconImageView.convert(header.searchIconImageView.bounds, to: rootView)
+        let headerMagnifierInRoot = header.convert(header.searchIconFrameInHeader, to: rootView)
         let headerSearchFieldInRoot = visualAlignmentRectInRoot(header.searchField)
         let headerGearInRoot = header.convert(header.preferencesGlyphFrameInHeader, to: rootView)
 
@@ -879,9 +863,9 @@ final class FloatingBarUITests: XCTestCase {
         // Footer coordinates in rootView
         let footer = vc.footerView
         XCTAssertTrue(footer.isContextIconVisible, "Expected host app icon visible for TextEdit dialog")
-        let footerHostIconInRoot = footer.hostIconView.convert(footer.hostIconView.bounds, to: rootView)
-        let footerContextLabelInRoot = visualAlignmentRectInRoot(footer.contextTextField)
-        let footerRightStackInRoot = footer.trailingHintsStack.convert(footer.trailingHintsStack.bounds, to: rootView)
+        let footerHostIconInRoot = footer.convert(footer.hostIconFrameInFooter, to: rootView)
+        let footerContextLabelInRoot = footer.convert(footer.contextLabelFrameInFooter, to: rootView)
+        let footerRightStackInRoot = footer.convert(footer.trailingHintsFrameInFooter, to: rootView)
 
         // Verify left-edge chrome anchors
         XCTAssertEqual(headerMagnifierInRoot.midX, 28.0, accuracy: 0.5)
@@ -931,14 +915,14 @@ final class FloatingBarUITests: XCTestCase {
             XCTAssertEqual(capsuleInRoot.maxX, panelWidth - 8.0, accuracy: 0.5, "Row \(row) capsule maxX")
 
             // Left icon centerX == 28pt (flush left edge == 16pt with '全部' filter pill)
-            let rowFolderIconInRoot = cell.folderIconView.convert(cell.folderIconView.bounds, to: rootView)
+            let rowFolderIconInRoot = cell.convert(cell.folderIconFrame, to: rootView)
             XCTAssertLessThanOrEqual(abs(headerMagnifierInRoot.midX - rowFolderIconInRoot.midX), 1.0, "Row \(row) magnifier vs folder icon")
             XCTAssertLessThanOrEqual(abs(rowFolderIconInRoot.midX - footerHostIconInRoot.midX), 1.0, "Row \(row) folder icon vs footer icon")
             XCTAssertEqual(rowFolderIconInRoot.minX, allFilterPillInRoot.minX, accuracy: 0.5, "Row \(row) folder icon minX vs filter pill")
 
             // Left text visual glyph leading == 48pt (identical across header, rows, and footer)
-            let titleInRoot = visualAlignmentRectInRoot(cell.titleTextField)
-            let pathInRoot = visualAlignmentRectInRoot(cell.pathTextField)
+            let titleInRoot = cell.convert(cell.titleFrame, to: rootView)
+            let pathInRoot = cell.convert(cell.pathFrame, to: rootView)
             XCTAssertEqual(titleInRoot.minX, 48.0, accuracy: 0.5, "Row \(row) title minX")
             XCTAssertEqual(pathInRoot.minX, 48.0, accuracy: 0.5, "Row \(row) path minX")
             XCTAssertEqual(titleInRoot.minX, headerSearchFieldInRoot.minX, accuracy: 0.5, "Row \(row) title vs header search text")
@@ -957,7 +941,7 @@ final class FloatingBarUITests: XCTestCase {
             let expectedLook: FOSKeycapView.Look = (row == 0 || row == 2) ? .flat : .ghost
             XCTAssertEqual(cell.shortcutKeycapView.look, expectedLook, "Row \(row) keycap look")
             let keycapInRoot = cell.shortcutKeycapView.convert(cell.shortcutKeycapView.bounds, to: rootView)
-            let keycapLabelInRoot = cell.shortcutKeycapView.labelField.convert(cell.shortcutKeycapView.labelField.bounds, to: rootView)
+            let keycapLabelInRoot = cell.shortcutKeycapView.convert(cell.shortcutKeycapView.labelFrame, to: rootView)
             keycapMaxXs.append(keycapInRoot.maxX)
             keycapLabelCenterXs.append(keycapLabelInRoot.midX)
 
@@ -1038,9 +1022,18 @@ final class FloatingBarUITests: XCTestCase {
         let controller = makeController()
         defer { controller.reclaimIdleResources() }
 
+        // Even if startup refreshed entries before pre-warm, prewarmOffscreen() must NOT bind
+        // entries or trigger FolderIconCache / IconServices before the first real dialog opens.
+        FolderIconCache.shared.clear()
+        controller.updateEntries(makeEntries(count: 4))
         controller.prewarmOffscreen()
         XCTAssertTrue(controller.isPanelLoaded)
         XCTAssertFalse(controller.isVisible)
+        XCTAssertEqual(
+            FolderIconCache.shared.cachedCount,
+            0,
+            "Offscreen pre-warm must not replay entries or trigger IconServices before first show"
+        )
         XCTAssertNil(
             controller.panel.fieldEditor(false, for: controller.viewController.searchField),
             "Pre-warming must never eagerly allocate TransparentFieldEditor"
@@ -1050,6 +1043,32 @@ final class FloatingBarUITests: XCTestCase {
         let vc = controller.viewController
         XCTAssertFalse(vc.surfaceView.usesLiquidGlass)
         XCTAssertTrue(vc.surfaceView.subviews.contains { $0 is NSVisualEffectView })
+
+        // Verify ultra-lean view hierarchy: 0 NSTextField, 0 NSTextView, 0 NSButton, 0 NSImageView.
+        func collectViews(in root: NSView) -> [NSView] {
+            [root] + root.subviews.flatMap { collectViews(in: $0) }
+        }
+        let allSubtreeViews = collectViews(in: vc.view)
+        XCTAssertEqual(
+            allSubtreeViews.filter { $0 is NSTextField }.count,
+            0,
+            "Floating bar must use pure CALayer/NSTextInputClient views (zero NSTextField)"
+        )
+        XCTAssertEqual(
+            allSubtreeViews.filter { $0 is NSTextView }.count,
+            0,
+            "Floating bar must never allocate NSTextView / TextKit"
+        )
+        XCTAssertEqual(
+            allSubtreeViews.filter { $0 is NSButton }.count,
+            0,
+            "Floating bar must use pure CALayer FOSLayerButton instead of NSButton"
+        )
+        XCTAssertEqual(
+            allSubtreeViews.filter { $0 is NSImageView }.count,
+            0,
+            "Floating bar must use CALayer.contents instead of NSImageView"
+        )
 
         // Show must immediately present at alphaValue == 1.0 (zero 130ms fade-in from 0.01).
         controller.show(attachedTo: makeDialog(), entries: makeEntries(count: 4), query: "")
@@ -1076,14 +1095,38 @@ final class FloatingBarUITests: XCTestCase {
             }
         }
 
-        assertPureBitmapIcon(vc.headerView.searchIconImageView.image, label: "header magnifier")
-        assertPureBitmapIcon(vc.headerView.refreshControl.image, label: "header refresh")
-        assertPureBitmapIcon(vc.headerView.preferencesControl.image, label: "header gear")
+        assertPureBitmapIcon(vc.headerView.searchIconNSImage, label: "header magnifier")
+        assertPureBitmapIcon(vc.headerView.refreshControl.iconNSImage, label: "header refresh")
+        assertPureBitmapIcon(vc.headerView.preferencesControl.iconNSImage, label: "header gear")
         if let row0 = vc.resultsListView.visibleRowView(forEntryIndex: 0) {
-            assertPureBitmapIcon(row0.favoriteStarButton.image, label: "row favorite star")
+            assertPureBitmapIcon(row0.favoriteStarButton.iconNSImage, label: "row favorite star")
         } else {
             XCTFail("Expected row 0")
         }
+
+        // Verify focusing & typing in QuickJumpSearchField works via pure NSTextInputClient
+        // without EVER allocating a TextKit field editor, and supports Undo/Redo + idle cleanup.
+        controller.focusSearchField()
+        XCTAssertTrue(controller.panel.firstResponder === vc.searchField)
+        XCTAssertNil(controller.panel.fieldEditor(false, for: vc.searchField))
+        vc.searchField.insertText("fos", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertEqual(vc.searchField.stringValue, "fos")
+        vc.searchField.undo()
+        XCTAssertEqual(vc.searchField.stringValue, "")
+        vc.searchField.redo()
+        XCTAssertEqual(vc.searchField.stringValue, "fos")
+        controller.hide()
+        controller.performIdleMaintenance()
+        XCTAssertNil(controller.panel.fieldEditor(false, for: vc.searchField))
+
+        // Re-showing after idle backing purge must repaint rows, search field, and footer cleanly.
+        controller.show(attachedTo: makeDialog(), entries: makeEntries(count: 3), query: "")
+        controller.panel.layoutIfNeeded()
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertEqual(controller.panel.alphaValue, 1.0, accuracy: 0.001)
+        XCTAssertTrue(vc.footerView.isContextIconVisible)
+        XCTAssertNotNil(vc.resultsListView.visibleRowView(forEntryIndex: 0))
+        XCTAssertFalse(vc.resultsListView.visibleRowView(forEntryIndex: 0)?.renderedTitleAttributedString.string.isEmpty ?? true)
 
         for glyph in FOSVectorGlyph.allCases {
             let cg = glyph.cgImage(size: 16, tintColor: .labelColor)
@@ -1151,7 +1194,7 @@ final class FloatingBarUITests: XCTestCase {
 
         // 2. Clicking on row title/path text hits FolderCellView (acceptsFirstMouse == true) and triggers row click.
         let titleMidInList = row0.convert(
-            NSPoint(x: row0.titleTextField.frame.midX, y: row0.titleTextField.frame.midY),
+            NSPoint(x: row0.titleFrame.midX, y: row0.titleFrame.midY),
             to: listView
         )
         let titleHit = row0.hitTest(titleMidInList)
@@ -1169,9 +1212,7 @@ final class FloatingBarUITests: XCTestCase {
 
         // 4. First click inside QuickJumpSearchField on a passive non-key FloatingBarPanel arms
         //    allowsAutomaticFirstResponder before AppKit dispatches mouseDown so 1 click focuses search.
-        guard let searchField = vc.searchField as? QuickJumpSearchField else {
-            return XCTFail("Expected QuickJumpSearchField")
-        }
+        let searchField = vc.searchField
         XCTAssertFalse(searchField.allowsAutomaticFirstResponder, "Passive show must keep automatic first responder disarmed")
         XCTAssertTrue(searchField.needsPanelToBecomeKey, "Search field must declare needsPanelToBecomeKey for single-click focus")
 

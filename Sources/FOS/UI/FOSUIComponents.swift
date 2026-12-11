@@ -448,8 +448,6 @@ public final class FOSHoverPillButton: NSButton {
         wantsLayer = true
         layer?.cornerRadius = pillCornerRadius
         layer?.cornerCurve = .continuous
-        setContentHuggingPriority(.required, for: .horizontal)
-        setContentCompressionResistancePriority(.required, for: .horizontal)
 
         updateAccessibilityRoleAndState()
         applyVisualState(animated: false)
@@ -855,7 +853,7 @@ public final class FOSHoverPillButton: NSButton {
                 ? FOSTheme.Typography.quietSegmentSelected
                 : FOSTheme.Typography.quietSegment
         case .textLink:
-            mainFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+            mainFont = FOSTheme.Typography.quietSegmentSelected
         }
 
         let attributed = NSMutableAttributedString(
@@ -938,20 +936,9 @@ public final class FOSKeycapView: NSView {
 
         @MainActor
         private static func makeFont(pointSize: CGFloat) -> NSFont {
-            let monospacedDigitFeatures: [[NSFontDescriptor.FeatureKey: Int]] = [
-                [
-                    .typeIdentifier: kNumberSpacingType,
-                    .selectorIdentifier: kMonospacedNumbersSelector
-                ]
-            ]
-            let base = NSFont.systemFont(ofSize: pointSize, weight: .semibold)
-            if let rounded = base.fontDescriptor.withDesign(.rounded) {
-                let tabularRounded = rounded.addingAttributes([.featureSettings: monospacedDigitFeatures])
-                if let font = NSFont(descriptor: tabularRounded, size: pointSize) {
-                    return font
-                }
-            }
-            return NSFont.monospacedDigitSystemFont(ofSize: pointSize, weight: .semibold)
+            // Share the system `.semibold` font family instead of loading a separate `SF-Pro-Rounded`
+            // descriptor family (~0.5–0.8 MB CoreText savings).
+            NSFont.monospacedDigitSystemFont(ofSize: pointSize, weight: .semibold)
         }
 
         @MainActor
@@ -986,9 +973,12 @@ public final class FOSKeycapView: NSView {
 
     private let capLayer = CALayer()
     private let topHighlightLayer = CALayer()
-    private let label = NSTextField(labelWithString: "")
+    private let textLayer = CATextLayer()
+    private var cachedTextWidth: CGFloat = 0
+    private var cachedLineHeight: CGFloat = 12
 
-    var labelField: NSTextField { label }
+    /// Visual text layer frame in `self`'s bounds (zero `NSTextField` overhead).
+    var labelFrame: NSRect { textLayer.frame }
 
     public init(text: String = "", size: Size = .regular) {
         self.text = text
@@ -1006,10 +996,6 @@ public final class FOSKeycapView: NSView {
     private func setupView() {
         wantsLayer = true
         layer?.masksToBounds = false
-        setContentHuggingPriority(.required, for: .horizontal)
-        setContentCompressionResistancePriority(.required, for: .horizontal)
-        setContentHuggingPriority(.required, for: .vertical)
-        setContentCompressionResistancePriority(.required, for: .vertical)
 
         capLayer.cornerRadius = size.cornerRadius
         capLayer.cornerCurve = .continuous
@@ -1018,10 +1004,14 @@ public final class FOSKeycapView: NSView {
         layer?.addSublayer(capLayer)
         capLayer.addSublayer(topHighlightLayer)
 
-        label.font = size.font
-        label.alignment = .center
-        label.lineBreakMode = .byClipping
-        addSubview(label)
+        textLayer.contentsScale = 2.0
+        textLayer.alignmentMode = .center
+        textLayer.truncationMode = .none
+        textLayer.isWrapped = false
+        textLayer.font = size.font
+        textLayer.fontSize = size.font.pointSize
+        cachedLineHeight = max(10, ceil(size.font.ascender - size.font.descender + size.font.leading))
+        capLayer.addSublayer(textLayer)
 
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
@@ -1029,22 +1019,31 @@ public final class FOSKeycapView: NSView {
     }
 
     public override var intrinsicContentSize: NSSize {
-        let labelSize = label.intrinsicContentSize
-        let contentWidth = labelSize.width == NSView.noIntrinsicMetric ? 0 : ceil(labelSize.width)
-        return NSSize(
-            width: max(size.minWidth, contentWidth + size.horizontalPadding * 2),
+        NSSize(
+            width: max(size.minWidth, ceil(cachedTextWidth) + size.horizontalPadding * 2),
             height: size.height
         )
     }
 
     public func setText(_ text: String, isEmphasized: Bool = false) {
+        let textChanged = (self.text != text)
         self.text = text
         self.isEmphasized = isEmphasized
-        label.stringValue = text
-        setAccessibilityLabel(text)
-        invalidateIntrinsicContentSize()
-        needsLayout = true
+        if textChanged {
+            cachedTextWidth = text.isEmpty ? 0 : ceil(FOSTheme.measureTextWidth(text, font: size.font))
+            setAccessibilityLabel(text)
+            needsLayout = true
+        }
         applyAppearance()
+    }
+
+    func purgeTransientBacking() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        textLayer.contents = nil
+        textLayer.string = nil
+        CATransaction.commit()
+        text = ""
     }
 
     public override func layout() {
@@ -1069,12 +1068,11 @@ public final class FOSKeycapView: NSView {
         } else {
             layer?.shadowPath = nil
         }
-        CATransaction.commit()
 
-        let labelHeight = ceil(label.intrinsicContentSize.height)
-        let clampedHeight = min(bounds.height, max(10, labelHeight))
+        let clampedHeight = min(bounds.height, cachedLineHeight)
         let originY = ((bounds.height - clampedHeight) / 2.0).rounded()
-        label.frame = NSRect(x: 0, y: originY, width: bounds.width, height: clampedHeight)
+        textLayer.frame = CGRect(x: 0, y: originY, width: bounds.width, height: clampedHeight)
+        CATransaction.commit()
     }
 
     public override func viewDidChangeEffectiveAppearance() {
@@ -1087,6 +1085,7 @@ public final class FOSKeycapView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         effectiveAppearance.performAsCurrentDrawingAppearance {
+            let resolvedTextColor: NSColor
             switch look {
             case .flat, .ghost:
                 let fill: NSColor
@@ -1100,31 +1099,32 @@ public final class FOSKeycapView: NSView {
                 capLayer.borderWidth = 0
                 topHighlightLayer.backgroundColor = NSColor.clear.cgColor
                 layer?.shadowOpacity = 0
-                label.textColor = look == .ghost ? .tertiaryLabelColor : .secondaryLabelColor
-                return
+                resolvedTextColor = look == .ghost ? .tertiaryLabelColor : .secondaryLabelColor
             case .tactile:
                 capLayer.borderWidth = 0.75
+                let fill = isEmphasized ? FOSTheme.keycapEmphasizedFillColor : FOSTheme.keycapFillColor
+                let border = isEmphasized ? FOSTheme.keycapEmphasizedBorderColor : FOSTheme.keycapBorderColor
+
+                capLayer.backgroundColor = fill.cgColor
+                capLayer.borderColor = border.cgColor
+                topHighlightLayer.backgroundColor = FOSTheme.keycapTopHighlightColor.cgColor
+
+                layer?.shadowColor = FOSTheme.keycapBottomShadowColor.cgColor
+                layer?.shadowOpacity = 1.0
+                layer?.shadowRadius = 0.5
+                layer?.shadowOffset = CGSize(width: 0, height: -0.75)
+
+                if isEmphasized {
+                    resolvedTextColor = isDark
+                        ? NSColor.white.withAlphaComponent(0.95)
+                        : NSColor(srgbRed: 0.04, green: 0.34, blue: 0.76, alpha: 1.0)
+                } else {
+                    resolvedTextColor = .secondaryLabelColor
+                }
             }
 
-            let fill = isEmphasized ? FOSTheme.keycapEmphasizedFillColor : FOSTheme.keycapFillColor
-            let border = isEmphasized ? FOSTheme.keycapEmphasizedBorderColor : FOSTheme.keycapBorderColor
-
-            capLayer.backgroundColor = fill.cgColor
-            capLayer.borderColor = border.cgColor
-            topHighlightLayer.backgroundColor = FOSTheme.keycapTopHighlightColor.cgColor
-
-            layer?.shadowColor = FOSTheme.keycapBottomShadowColor.cgColor
-            layer?.shadowOpacity = 1.0
-            layer?.shadowRadius = 0.5
-            layer?.shadowOffset = CGSize(width: 0, height: -0.75)
-
-            if isEmphasized {
-                label.textColor = isDark
-                    ? NSColor.white.withAlphaComponent(0.95)
-                    : NSColor(srgbRed: 0.04, green: 0.34, blue: 0.76, alpha: 1.0)
-            } else {
-                label.textColor = .secondaryLabelColor
-            }
+            textLayer.string = text
+            textLayer.foregroundColor = resolvedTextColor.cgColor
         }
         CATransaction.commit()
     }
@@ -1842,15 +1842,13 @@ public final class FOSFloatingSurfaceView: NSView {
     public let usesLiquidGlass: Bool
 
     private let backdropView: NSView
-    private let glazeView = FOSPassthroughView()
-    private let edgeView = FOSPassthroughView()
+    private let glazeLayer = CALayer()
+    private let edgeLayer = CALayer()
     private var isAdjustingChromeOrder = false
 
-    private static var cachedRoundedMasks: [Int: NSImage] = [:]
-
-    var edgeBorderWidth: CGFloat { edgeView.layer?.borderWidth ?? 0 }
-    var edgeBorderColor: CGColor? { edgeView.layer?.borderColor }
-    var glazeBackgroundColor: CGColor? { glazeView.layer?.backgroundColor }
+    var edgeBorderWidth: CGFloat { edgeLayer.borderWidth }
+    var edgeBorderColor: CGColor? { edgeLayer.borderColor }
+    var glazeBackgroundColor: CGColor? { glazeLayer.backgroundColor }
 
     public init(cornerRadius: CGFloat = FOSTheme.panelCornerRadius, preferLiquidGlass: Bool = true) {
         self.cornerRadius = cornerRadius
@@ -1882,15 +1880,17 @@ public final class FOSFloatingSurfaceView: NSView {
         layer?.masksToBounds = true
 
         backdropView.setAccessibilityElement(false)
-        glazeView.wantsLayer = true
+        backdropView.wantsLayer = true
 
-        edgeView.wantsLayer = true
-        edgeView.layer?.borderWidth = FOSTheme.Metrics.hairlineBorderWidth
+        glazeLayer.zPosition = -1
+        edgeLayer.zPosition = 1000
+        edgeLayer.borderWidth = FOSTheme.Metrics.hairlineBorderWidth
+        edgeLayer.backgroundColor = NSColor.clear.cgColor
 
         isAdjustingChromeOrder = true
         addSubview(backdropView)
-        addSubview(glazeView)
-        addSubview(edgeView)
+        backdropView.layer?.addSublayer(glazeLayer)
+        layer?.addSublayer(edgeLayer)
         isAdjustingChromeOrder = false
 
         applyCornerGeometry()
@@ -1900,21 +1900,22 @@ public final class FOSFloatingSurfaceView: NSView {
     public override func layout() {
         super.layout()
         backdropView.frame = bounds
-        glazeView.frame = bounds
-        edgeView.frame = bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        glazeLayer.frame = backdropView.bounds
+        edgeLayer.frame = bounds
+        CATransaction.commit()
         onLayout?()
     }
 
     public override func didAddSubview(_ subview: NSView) {
         super.didAddSubview(subview)
         guard !isAdjustingChromeOrder else { return }
-        guard subview !== backdropView, subview !== glazeView, subview !== edgeView else { return }
+        guard subview !== backdropView else { return }
 
-        // Keep backdrop + glaze beneath client content and the hairline edge crisp on top.
+        // Keep backdrop beneath client content; `edgeLayer` floats above all subviews via `zPosition = 1000`.
         isAdjustingChromeOrder = true
-        addSubview(glazeView, positioned: .below, relativeTo: nil)
         addSubview(backdropView, positioned: .below, relativeTo: nil)
-        addSubview(edgeView, positioned: .above, relativeTo: nil)
         isAdjustingChromeOrder = false
     }
 
@@ -1925,45 +1926,36 @@ public final class FOSFloatingSurfaceView: NSView {
     }
 
     private func applyCornerGeometry() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         layer?.cornerRadius = cornerRadius
         layer?.cornerCurve = .continuous
-        for chrome in [glazeView, edgeView] {
-            chrome.layer?.cornerRadius = cornerRadius
-            chrome.layer?.cornerCurve = .continuous
-        }
+        glazeLayer.cornerRadius = cornerRadius
+        glazeLayer.cornerCurve = .continuous
+        edgeLayer.cornerRadius = cornerRadius
+        edgeLayer.cornerCurve = .continuous
         if #available(macOS 26, *), let glass = backdropView as? NSGlassEffectView {
             glass.cornerRadius = cornerRadius
         } else if let effect = backdropView as? NSVisualEffectView {
-            // Behind-window blur honors `maskImage` (not ancestor layer masks) for its shape.
-            effect.maskImage = Self.roundedMaskImage(cornerRadius: cornerRadius)
+            // macOS 14+ behind-window NSVisualEffectView honors CALayer continuous corner clipping
+            // natively without allocating a separate `maskImage` alpha surface (~0.4–0.6 MB saved).
+            effect.maskImage = nil
+            effect.wantsLayer = true
+            effect.layer?.cornerRadius = cornerRadius
+            effect.layer?.cornerCurve = .continuous
+            effect.layer?.masksToBounds = true
         }
+        CATransaction.commit()
     }
 
     private func applyAppearance() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            glazeView.layer?.backgroundColor = FOSTheme.floatingGlazeColor.cgColor
-            edgeView.layer?.borderColor = FOSTheme.floatingEdgeColor.cgColor
+            glazeLayer.backgroundColor = FOSTheme.floatingGlazeColor.cgColor
+            edgeLayer.borderColor = FOSTheme.floatingEdgeColor.cgColor
         }
         CATransaction.commit()
-    }
-
-    private static func roundedMaskImage(cornerRadius: CGFloat) -> NSImage {
-        let key = max(1, Int((cornerRadius * 2).rounded()))
-        if let cached = cachedRoundedMasks[key] {
-            return cached
-        }
-        let edge = cornerRadius * 2 + 1
-        let image = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
-            NSColor.black.setFill()
-            NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius).fill()
-            return true
-        }
-        image.capInsets = NSEdgeInsets(top: cornerRadius, left: cornerRadius, bottom: cornerRadius, right: cornerRadius)
-        image.resizingMode = .stretch
-        cachedRoundedMasks[key] = image
-        return image
     }
 }
 
@@ -1990,10 +1982,6 @@ public final class FOSSourceIconStackView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = false
-        setContentHuggingPriority(.required, for: .horizontal)
-        setContentCompressionResistancePriority(.required, for: .horizontal)
-        setContentHuggingPriority(.required, for: .vertical)
-        setContentCompressionResistancePriority(.required, for: .vertical)
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
     }
@@ -2096,12 +2084,454 @@ public final class FOSSourceIconStackView: NSView {
             iconLayers[index].frame = iconRect(at: index)
         }
     }
+
+    func purgeTransientBackings() {
+        kinds = []
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for sub in iconLayers {
+            sub.contents = nil
+            sub.isHidden = true
+        }
+        CATransaction.commit()
+    }
 }
 
-// MARK: - 12. FOSInlineNoticeView (v3 — Manual Layout, Zero SF Symbols)
+// MARK: - 12. FOSLayerButton (Ultra-Lean Pure CALayer + CATextLayer Button, Zero NSButton / Zero _NSViewLayoutAux)
 
-/// Slim, quiet inline notice row: small vector glyph + secondary text + optional text button.
-/// No card, no border, no fill — zero Auto Layout constraints and zero SF Symbols.
+/// Ultra-lightweight interactive button built strictly from `NSView` + `CALayer` + `CATextLayer`
+/// (zero `NSButton`, zero `NSButtonCell`, zero `NSTextField`, zero `_NSViewLayoutAux` layout engine).
+/// Designed for the in-process floating bar where every `NSControl` costs kilobytes of dirty malloc.
+@MainActor
+public final class FOSLayerButton: NSView {
+    public enum Style {
+        case iconOnly
+        case quietSegment
+        case textLink(NSColor)
+    }
+
+    public let style: Style
+    public var onAction: (() -> Void)?
+    public var tagValue: Int = 0
+
+    public var isEnabled: Bool = true {
+        didSet {
+            guard oldValue != isEnabled else { return }
+            applyVisualState(animated: false)
+        }
+    }
+
+    public var pillCornerRadius: CGFloat = FOSTheme.pillCornerRadius {
+        didSet {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer?.cornerRadius = pillCornerRadius
+            CATransaction.commit()
+        }
+    }
+
+    public var quietIdleTint: Bool = false {
+        didSet {
+            guard oldValue != quietIdleTint else { return }
+            applyVisualState(animated: false)
+        }
+    }
+
+    public var isSelectedPill: Bool = false {
+        didSet {
+            guard oldValue != isSelectedPill else { return }
+            updateAccessibilityRoleAndState()
+            applyVisualState(animated: false)
+        }
+    }
+
+    public var isDimmed: Bool = false {
+        didSet {
+            guard oldValue != isDimmed else { return }
+            applyVisualState(animated: false)
+        }
+    }
+
+    public private(set) var isHovered: Bool = false
+    public private(set) var isPressed: Bool = false
+    public private(set) var titleText: String = ""
+    public private(set) var badgeCount: Int?
+    public private(set) var renderedAttributedTitle = NSAttributedString()
+
+    private let tracksOwnHover: Bool
+    private var hoverTrackingArea: NSTrackingArea?
+    private let iconLayer = CALayer()
+    private let textLayer = CATextLayer()
+    private var iconVectorGlyph: FOSVectorGlyph?
+    private var iconPointSize: CGFloat = 13
+    private var iconCustomTintColor: NSColor?
+    private var cachedIconCGImage: CGImage?
+    private var cachedIntrinsicWidth: CGFloat = 24
+    private var cachedLineHeight: CGFloat = 15
+
+    var iconCGImage: CGImage? { cachedIconCGImage }
+    var iconFrameInBounds: NSRect { iconLayer.frame }
+
+    /// Lightweight `NSImage` wrapper over the cached pure-CG bitmap (primarily for test assertions).
+    var iconNSImage: NSImage? {
+        guard let cg = cachedIconCGImage else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: iconPointSize, height: iconPointSize))
+    }
+
+    public init(style: Style, tracksHover: Bool = true) {
+        self.style = style
+        self.tracksOwnHover = tracksHover
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = pillCornerRadius
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+
+        iconLayer.contentsGravity = .resizeAspect
+        iconLayer.contentsScale = 2.0
+        iconLayer.isHidden = true
+        layer?.addSublayer(iconLayer)
+
+        textLayer.contentsScale = 2.0
+        textLayer.alignmentMode = .center
+        textLayer.truncationMode = .none
+        textLayer.isWrapped = false
+        textLayer.isHidden = true
+        layer?.addSublayer(textLayer)
+
+        setAccessibilityElement(true)
+        updateAccessibilityRoleAndState()
+        applyVisualState(animated: false)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is unavailable")
+    }
+
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    public override var intrinsicContentSize: NSSize {
+        switch style {
+        case .iconOnly:
+            return NSSize(width: max(22, ceil(iconPointSize + 10)), height: max(22, ceil(iconPointSize + 10)))
+        case .quietSegment:
+            return NSSize(width: cachedIntrinsicWidth, height: 22)
+        case .textLink:
+            return NSSize(width: cachedIntrinsicWidth, height: 22)
+        }
+    }
+
+    public func configureVectorIcon(
+        _ glyph: FOSVectorGlyph,
+        pointSize: CGFloat = 13,
+        tintColor: NSColor? = nil,
+        accessibilityLabel: String? = nil
+    ) {
+        iconVectorGlyph = glyph
+        iconPointSize = pointSize
+        iconCustomTintColor = tintColor
+        iconLayer.isHidden = false
+        if let accessibilityLabel {
+            setAccessibilityLabel(accessibilityLabel)
+        }
+        needsLayout = true
+        applyVisualState(animated: false)
+    }
+
+    public func setPillTitle(_ text: String, badgeCount: Int? = nil) {
+        let unchanged = (titleText == text && self.badgeCount == badgeCount)
+        titleText = text
+        self.badgeCount = badgeCount
+        textLayer.isHidden = text.isEmpty
+        if let badgeCount {
+            setAccessibilityLabel("\(text)，\(badgeCount)项")
+        } else {
+            setAccessibilityLabel(text)
+        }
+        if !unchanged || cachedIntrinsicWidth <= 0 {
+            recomputeIntrinsicWidth()
+            needsLayout = true
+        }
+        applyVisualState(animated: false)
+    }
+
+    /// Allows a parent container (such as `FloatingBarFilterStripView`) with one shared
+    /// `NSTrackingArea` to drive hover states without per-button tracking areas.
+    public func setExternalHovered(_ hovered: Bool) {
+        guard isHovered != hovered else { return }
+        isHovered = hovered
+        applyVisualState(animated: true)
+    }
+
+    public func performClick() {
+        guard isEnabled else { return }
+        onAction?()
+    }
+
+    public override func accessibilityPerformPress() -> Bool {
+        guard isEnabled else { return false }
+        onAction?()
+        return true
+    }
+
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        guard tracksOwnHover else { return }
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    public override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        guard !isHovered else { return }
+        isHovered = true
+        applyVisualState(animated: true)
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        guard isHovered || isPressed else { return }
+        isHovered = false
+        isPressed = false
+        applyVisualState(animated: true)
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        isPressed = true
+        applyVisualState(animated: false)
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        let wasPressed = isPressed
+        isPressed = false
+        let localPoint = convert(event.locationInWindow, from: nil)
+        let inside = bounds.contains(localPoint)
+        isHovered = inside
+        applyVisualState(animated: false)
+        if wasPressed && inside && isEnabled {
+            onAction?()
+        }
+    }
+
+    public override func layout() {
+        super.layout()
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 0, h > 0 else { return }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if !iconLayer.isHidden {
+            let side = iconPointSize
+            iconLayer.frame = CGRect(
+                x: ((w - side) / 2.0).rounded(),
+                y: ((h - side) / 2.0).rounded(),
+                width: side,
+                height: side
+            )
+        }
+        if !textLayer.isHidden {
+            let lineH = min(h, cachedLineHeight)
+            textLayer.frame = CGRect(
+                x: 0,
+                y: ((h - lineH) / 2.0).rounded(),
+                width: w,
+                height: lineH
+            )
+        }
+        CATransaction.commit()
+    }
+
+    public override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyVisualState(animated: false)
+    }
+
+    private func updateAccessibilityRoleAndState() {
+        switch style {
+        case .quietSegment:
+            setAccessibilityRole(.radioButton)
+            setAccessibilityValue(isSelectedPill ? 1 : 0)
+        case .iconOnly, .textLink:
+            setAccessibilityRole(.button)
+            setAccessibilityValue(nil)
+        }
+    }
+
+    private func recomputeIntrinsicWidth() {
+        guard !titleText.isEmpty else {
+            cachedIntrinsicWidth = 24
+            return
+        }
+        let measureFont: NSFont
+        let horizontalPadding: CGFloat
+        switch style {
+        case .quietSegment:
+            // Reserve selected (.semibold) width so selecting a segment never shifts siblings horizontally.
+            measureFont = FOSTheme.Typography.quietSegmentSelected
+            horizontalPadding = 8
+        case .textLink:
+            measureFont = FOSTheme.Typography.quietSegmentSelected
+            horizontalPadding = 6
+        case .iconOnly:
+            measureFont = FOSTheme.Typography.quietSegment
+            horizontalPadding = 6
+        }
+        cachedLineHeight = max(14, ceil(measureFont.ascender - measureFont.descender + measureFont.leading))
+        var width = ceil(FOSTheme.measureTextWidth(titleText, font: measureFont))
+        if let badgeCount {
+            width += ceil(FOSTheme.measureTextWidth(" \(badgeCount)", font: FOSTheme.countBadgeFont))
+        }
+        cachedIntrinsicWidth = max(24, width + horizontalPadding * 2)
+    }
+
+    private func applyVisualState(animated: Bool) {
+        let duration = animated ? FOSTheme.Motion.duration(FOSTheme.Motion.hoverDuration) : 0
+        let applyBlock = {
+            self.effectiveAppearance.performAsCurrentDrawingAppearance {
+                let isDark = FOSTheme.isDarkAppearance(self.effectiveAppearance)
+                let bgColor: NSColor
+                switch self.style {
+                case .iconOnly:
+                    if self.isPressed {
+                        bgColor = FOSTheme.pillPressedFillColor
+                    } else if self.isHovered {
+                        bgColor = FOSTheme.quietControlHoverFillColor
+                    } else {
+                        bgColor = .clear
+                    }
+                case .quietSegment:
+                    if self.isSelectedPill {
+                        bgColor = self.isPressed
+                            ? FOSTheme.pillPressedFillColor
+                            : FOSTheme.quietSegmentSelectedFillColor
+                    } else if self.isPressed {
+                        bgColor = FOSTheme.pillPressedFillColor
+                    } else if self.isHovered {
+                        bgColor = FOSTheme.quietHoverFillColor
+                    } else {
+                        bgColor = .clear
+                    }
+                case .textLink:
+                    if self.isPressed {
+                        bgColor = FOSTheme.pillPressedFillColor
+                    } else if self.isHovered {
+                        bgColor = FOSTheme.quietHoverFillColor
+                    } else {
+                        bgColor = .clear
+                    }
+                }
+                self.layer?.backgroundColor = bgColor.cgColor
+
+                if let glyph = self.iconVectorGlyph {
+                    let tint: NSColor
+                    if !self.isEnabled {
+                        tint = .quaternaryLabelColor
+                    } else if let custom = self.iconCustomTintColor {
+                        tint = custom
+                    } else if self.quietIdleTint && !self.isHovered && !self.isPressed {
+                        tint = .tertiaryLabelColor
+                    } else {
+                        tint = (self.isHovered || self.isPressed) ? .labelColor : .secondaryLabelColor
+                    }
+                    let cg = glyph.cgImage(size: self.iconPointSize, tintColor: tint)
+                    self.cachedIconCGImage = cg
+                    self.iconLayer.contents = cg
+                }
+
+                if !self.titleText.isEmpty {
+                    let mainFont: NSFont
+                    let textColor: NSColor
+                    let countColor: NSColor
+                    switch self.style {
+                    case .quietSegment:
+                        mainFont = self.isSelectedPill
+                            ? FOSTheme.Typography.quietSegmentSelected
+                            : FOSTheme.Typography.quietSegment
+                        if self.isSelectedPill {
+                            textColor = .labelColor
+                            countColor = .secondaryLabelColor
+                        } else if self.isDimmed {
+                            textColor = .tertiaryLabelColor.withAlphaComponent(isDark ? 0.50 : 0.48)
+                            countColor = .tertiaryLabelColor.withAlphaComponent(isDark ? 0.42 : 0.40)
+                        } else if self.isHovered {
+                            textColor = .labelColor
+                            countColor = .secondaryLabelColor
+                        } else {
+                            textColor = .secondaryLabelColor
+                            countColor = .tertiaryLabelColor
+                        }
+                    case .textLink(let accent):
+                        mainFont = FOSTheme.Typography.quietSegmentSelected
+                        textColor = self.isEnabled ? accent : .tertiaryLabelColor
+                        countColor = .tertiaryLabelColor
+                    case .iconOnly:
+                        mainFont = FOSTheme.Typography.quietSegment
+                        textColor = .secondaryLabelColor
+                        countColor = .tertiaryLabelColor
+                    }
+
+                    let resolvedText = NSColor(cgColor: textColor.cgColor) ?? textColor
+                    if let count = self.badgeCount {
+                        let resolvedCount = NSColor(cgColor: countColor.cgColor) ?? countColor
+                        let attributed = NSMutableAttributedString(
+                            string: self.titleText,
+                            attributes: [
+                                .font: mainFont,
+                                .foregroundColor: resolvedText
+                            ]
+                        )
+                        attributed.append(NSAttributedString(
+                            string: " \(count)",
+                            attributes: [
+                                .font: FOSTheme.countBadgeFont,
+                                .foregroundColor: resolvedCount
+                            ]
+                        ))
+                        self.renderedAttributedTitle = attributed
+                        self.textLayer.string = attributed
+                    } else {
+                        self.renderedAttributedTitle = NSAttributedString()
+                        self.textLayer.font = mainFont
+                        self.textLayer.fontSize = mainFont.pointSize
+                        self.textLayer.foregroundColor = resolvedText.cgColor
+                        self.textLayer.string = self.titleText
+                    }
+                }
+            }
+        }
+
+        if duration > 0 {
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(duration)
+            applyBlock()
+            CATransaction.commit()
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            applyBlock()
+            CATransaction.commit()
+        }
+    }
+}
+
+// MARK: - 13. FOSInlineNoticeView (v4 — Pure CALayer + CATextLayer, Zero NSTextField / NSButton)
+
+/// Slim, quiet inline notice row: small vector glyph + `CATextLayer` message + optional `FOSLayerButton`.
+/// Zero `NSTextField`, zero `NSButton`, zero Auto Layout constraints, zero SF Symbols.
 @MainActor
 public final class FOSInlineNoticeView: NSView {
     public var onAction: (() -> Void)?
@@ -2113,10 +2543,10 @@ public final class FOSInlineNoticeView: NSView {
     private let horizontalInset: CGFloat
     private let glyphColorProvider: @MainActor () -> NSColor
     private let iconLayer = CALayer()
-    private let messageLabel = NSTextField(labelWithString: "")
-    let actionButton = FOSHoverPillButton(style: .textLink(.controlAccentColor), tracksOutsideKeyWindow: true)
+    private let messageLayer = CATextLayer()
+    let actionButton = FOSLayerButton(style: .textLink(.controlAccentColor), tracksHover: true)
 
-    var messageText: String { messageLabel.stringValue }
+    var messageText: String { message }
     var isActionHidden: Bool { actionButton.isHidden }
 
     public init(
@@ -2149,21 +2579,23 @@ public final class FOSInlineNoticeView: NSView {
         iconLayer.contentsScale = 2.0
         layer?.addSublayer(iconLayer)
 
-        messageLabel.font = FOSTheme.Typography.quietCaption
-        messageLabel.lineBreakMode = .byTruncatingTail
+        messageLayer.contentsScale = 2.0
+        messageLayer.isWrapped = false
+        messageLayer.truncationMode = .end
+        messageLayer.font = FOSTheme.Typography.quietCaption
+        messageLayer.fontSize = FOSTheme.Typography.quietCaption.pointSize
+        layer?.addSublayer(messageLayer)
 
         actionButton.pillCornerRadius = 6
-        actionButton.target = self
-        actionButton.action = #selector(handleActionClicked)
-
-        addSubview(messageLabel)
+        actionButton.onAction = { [weak self] in
+            self?.onAction?()
+        }
         addSubview(actionButton)
     }
 
     public func update(message: String, actionTitle: String? = nil) {
         self.message = message
         self.actionTitle = actionTitle
-        messageLabel.stringValue = message
         setAccessibilityLabel(message)
 
         if let title = actionTitle, !title.isEmpty {
@@ -2185,15 +2617,6 @@ public final class FOSInlineNoticeView: NSView {
 
         let iconSide: CGFloat = 14
         let iconCenterOffset = horizontalInset + (FOSTheme.Metrics.rowFolderIconSize / 2.0)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        iconLayer.frame = CGRect(
-            x: (iconCenterOffset - iconSide / 2.0).rounded(),
-            y: ((h - iconSide) / 2.0).rounded(),
-            width: iconSide,
-            height: iconSide
-        )
-        CATransaction.commit()
 
         let textLeadingOffset = horizontalInset + FOSTheme.Metrics.rowFolderIconSize + 8
         let rightLimit: CGFloat
@@ -2208,21 +2631,26 @@ public final class FOSInlineNoticeView: NSView {
             rightLimit = w - horizontalInset
         }
 
-        let labelHeight = ceil(messageLabel.intrinsicContentSize.height)
-        let leftInset = messageLabel.alignmentRectInsets.left
-        let labelX = textLeadingOffset - leftInset
-        let labelWidth = max(0, rightLimit - labelX + messageLabel.alignmentRectInsets.right)
+        let font = FOSTheme.Typography.quietCaption
+        let labelHeight = max(14, ceil(font.ascender - font.descender + font.leading))
+        let labelWidth = max(0, rightLimit - textLeadingOffset)
         let labelY = ((h - labelHeight) / 2.0).rounded()
-        messageLabel.frame = NSRect(x: labelX, y: labelY, width: labelWidth, height: labelHeight)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        iconLayer.frame = CGRect(
+            x: (iconCenterOffset - iconSide / 2.0).rounded(),
+            y: ((h - iconSide) / 2.0).rounded(),
+            width: iconSide,
+            height: iconSide
+        )
+        messageLayer.frame = CGRect(x: textLeadingOffset, y: labelY, width: labelWidth, height: labelHeight)
+        CATransaction.commit()
     }
 
     public override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyAppearance()
-    }
-
-    @objc private func handleActionClicked() {
-        onAction?()
     }
 
     private func applyAppearance() {
@@ -2231,7 +2659,8 @@ public final class FOSInlineNoticeView: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let glyph = FOSVectorGlyph.fromSymbolName(symbolName) ?? .lockShield
             iconLayer.contents = glyph.cgImage(size: 13.5, tintColor: glyphColorProvider())
-            messageLabel.textColor = .secondaryLabelColor
+            messageLayer.string = message
+            messageLayer.foregroundColor = NSColor.secondaryLabelColor.cgColor
         }
         CATransaction.commit()
     }

@@ -57,8 +57,10 @@ public final class FloatingBarFilterStripView: NSView {
     public var onSelectFilter: ((SourceFilter) -> Void)?
     public private(set) var activeFilter: SourceFilter = .all
 
-    private var orderedButtons: [FOSHoverPillButton] = []
-    private var filterButtons: [SourceFilter: FOSHoverPillButton] = [:]
+    private var orderedButtons: [FOSLayerButton] = []
+    private var filterButtons: [SourceFilter: FOSLayerButton] = [:]
+    private var stripTrackingArea: NSTrackingArea?
+    private weak var hoveredButton: FOSLayerButton?
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -88,7 +90,7 @@ public final class FloatingBarFilterStripView: NSView {
         for filter in SourceFilter.allCases {
             guard let button = filterButtons[filter] else { continue }
             if filter == .all {
-                if button.title != filter.title || button.isDimmed {
+                if button.titleText != filter.title || button.isDimmed {
                     button.setPillTitle(filter.title, badgeCount: nil)
                     button.isDimmed = false
                     didChange = true
@@ -119,8 +121,52 @@ public final class FloatingBarFilterStripView: NSView {
         }
     }
 
-    func button(for filter: SourceFilter) -> FOSHoverPillButton? {
+    public func refreshAppearance() {
+        for button in orderedButtons {
+            button.viewDidChangeEffectiveAppearance()
+        }
+    }
+
+    func button(for filter: SourceFilter) -> FOSLayerButton? {
         filterButtons[filter]
+    }
+
+    // MARK: Shared Hover Tracking (Single NSTrackingArea for All 5 Segments)
+
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = stripTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        stripTrackingArea = area
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        updateHover(at: convert(event.locationInWindow, from: nil))
+    }
+
+    public override func mouseEntered(with event: NSEvent) {
+        updateHover(at: convert(event.locationInWindow, from: nil))
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        hoveredButton?.setExternalHovered(false)
+        hoveredButton = nil
+    }
+
+    private func updateHover(at point: NSPoint) {
+        let target = orderedButtons.first { !$0.isHidden && $0.frame.contains(point) }
+        guard target !== hoveredButton else { return }
+        hoveredButton?.setExternalHovered(false)
+        hoveredButton = target
+        target?.setExternalHovered(true)
     }
 
     // MARK: Manual Frame Layout
@@ -139,6 +185,7 @@ public final class FloatingBarFilterStripView: NSView {
             let available = max(0, maxX - cursorX)
             let clampedWidth = min(desiredWidth, available)
             button.frame = NSRect(x: cursorX, y: originY, width: clampedWidth, height: buttonHeight)
+            button.layout()
             cursorX += clampedWidth + spacing
         }
     }
@@ -151,22 +198,17 @@ public final class FloatingBarFilterStripView: NSView {
         setAccessibilityLabel("来源筛选")
 
         for (index, filter) in SourceFilter.allCases.enumerated() {
-            let button = FOSHoverPillButton(style: .quietSegment, tracksOutsideKeyWindow: true)
-            button.tag = index
+            let button = FOSLayerButton(style: .quietSegment, tracksHover: false)
+            button.tagValue = index
             button.pillCornerRadius = 11
             button.setPillTitle(filter.title, badgeCount: nil)
             button.isSelectedPill = (filter == activeFilter)
-            button.target = self
-            button.action = #selector(handleSegmentClicked(_:))
+            button.onAction = { [weak self] in
+                self?.onSelectFilter?(filter)
+            }
             filterButtons[filter] = button
             orderedButtons.append(button)
             addSubview(button)
         }
-    }
-
-    @objc private func handleSegmentClicked(_ sender: FOSHoverPillButton) {
-        let allFilters = SourceFilter.allCases
-        guard sender.tag >= 0, sender.tag < allFilters.count else { return }
-        onSelectFilter?(allFilters[sender.tag])
     }
 }

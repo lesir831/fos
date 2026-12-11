@@ -44,7 +44,7 @@ public final class FloatingBarViewController: NSViewController {
 
     // MARK: Exposed Views & Subcomponents
 
-    public var searchField: NSTextField { headerView.searchField }
+    public var searchField: QuickJumpSearchField { headerView.searchField }
     public var resultsListView: QuickJumpListView { listView }
 
     let surfaceView = FOSFloatingSurfaceView(
@@ -54,11 +54,27 @@ public final class FloatingBarViewController: NSViewController {
     let headerView = FloatingBarHeaderView()
     let filterStripView = FloatingBarFilterStripView()
     let footerView = FloatingBarFooterView()
-    let permissionNoticeView = FOSInlineNoticeView(
-        symbolName: "lock.shield.fill",
-        message: "未授予辅助功能权限，跳转可能无法完成",
-        actionTitle: "授权"
-    )
+
+    /// Lazily materialized only when Accessibility permission is actually missing (or inspected by tests),
+    /// keeping zero notice-banner view/layer overhead in the normal trusted launch state.
+    private var _permissionNoticeView: FOSInlineNoticeView?
+    var permissionNoticeView: FOSInlineNoticeView {
+        if let existing = _permissionNoticeView {
+            return existing
+        }
+        let notice = FOSInlineNoticeView(
+            symbolName: "lock.shield.fill",
+            message: "未授予辅助功能权限，跳转可能无法完成",
+            actionTitle: "授权"
+        )
+        notice.onAction = { [weak self] in
+            self?.onOpenAccessibilitySettings?()
+        }
+        notice.actionButton.toolTip = "打开 系统设置 › 隐私与安全性 › 辅助功能"
+        permissionBannerContainer.addSubview(notice)
+        _permissionNoticeView = notice
+        return notice
+    }
 
     private let chromeDividerLayer = CALayer()
     private let noticeDividerLayer = CALayer()
@@ -68,13 +84,24 @@ public final class FloatingBarViewController: NSViewController {
     private let listView = QuickJumpListView()
 
     let emptyStateView = NSView()
-    private let emptyIconView = LayerIconView()
-    let emptyTitleLabel = NSTextField(labelWithString: "")
-    let emptyActionButton = FOSHoverPillButton(
+    private let emptyIconLayer = CALayer()
+    private let emptyTitleLayer = CATextLayer()
+    private var emptyTitleText: String = ""
+    let emptyActionButton = FOSLayerButton(
         style: .textLink(.controlAccentColor),
-        tracksOutsideKeyWindow: true
+        tracksHover: true
     )
 
+    var emptyTitleFrame: NSRect { emptyTitleLayer.frame }
+    var emptyTitleIntrinsicWidth: CGFloat {
+        ceil(FOSTheme.measureTextWidth(emptyTitleText, font: Self.emptyTitleFont))
+    }
+
+    private static let emptyTitleFont = NSFont.systemFont(ofSize: 13, weight: .regular)
+    private static let emptyTitleLineHeight: CGFloat = max(
+        17,
+        ceil(emptyTitleFont.ascender - emptyTitleFont.descender + emptyTitleFont.leading)
+    )
     private static let dividerThickness: CGFloat = 0.5
 
     // MARK: Lifecycle
@@ -186,6 +213,19 @@ public final class FloatingBarViewController: NSViewController {
         headerView.setLoading(loading)
     }
 
+    /// Releases transient CoreAnimation backing bitmaps while hidden so idle footprint drops
+    /// immediately without tearing down the pre-warmed view hierarchy.
+    func purgeTransientLayerBackings() {
+        listView.purgeTransientBackings()
+        footerView.purgeTransientBackings()
+        headerView.searchField.clearUndoHistoryIfIdle()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        emptyTitleLayer.contents = nil
+        emptyIconLayer.contents = nil
+        CATransaction.commit()
+    }
+
     public func setPermissionBannerVisible(_ visible: Bool) {
         guard isPermissionBannerVisible != visible else { return }
         isPermissionBannerVisible = visible
@@ -270,8 +310,9 @@ public final class FloatingBarViewController: NSViewController {
 
         permissionBannerContainer.frame = NSRect(x: 0, y: permY, width: w, height: permH)
         if isPermissionBannerVisible {
-            permissionNoticeView.frame = NSRect(x: 0, y: dividerH, width: w, height: max(0, permH - dividerH))
-            permissionNoticeView.layout()
+            let notice = permissionNoticeView
+            notice.frame = NSRect(x: 0, y: dividerH, width: w, height: max(0, permH - dividerH))
+            notice.layout()
         }
 
         let contentBottomY = footerDividerY + dividerH
@@ -298,9 +339,8 @@ public final class FloatingBarViewController: NSViewController {
         guard w > 0, h > 0 else { return }
 
         let iconSide: CGFloat = 26
-        let titleSize = emptyTitleLabel.intrinsicContentSize
-        let titleW = min(max(0, w - 40), ceil(titleSize.width))
-        let titleH = max(17, ceil(titleSize.height))
+        let titleW = min(max(0, w - 40), emptyTitleIntrinsicWidth)
+        let titleH = Self.emptyTitleLineHeight
         let btnW = min(max(0, w - 40), ceil(emptyActionButton.intrinsicContentSize.width))
         let btnH: CGFloat = 22
 
@@ -316,20 +356,25 @@ public final class FloatingBarViewController: NSViewController {
             width: btnW,
             height: btnH
         )
+        emptyActionButton.layout()
+
         let titleY = bottomY + btnH + gapTitleToBtn
-        emptyTitleLabel.frame = NSRect(
+        let iconY = titleY + titleH + gapIconToTitle
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        emptyTitleLayer.frame = CGRect(
             x: ((w - titleW) / 2.0).rounded(),
             y: titleY,
             width: titleW,
             height: titleH
         )
-        let iconY = titleY + titleH + gapIconToTitle
-        emptyIconView.frame = NSRect(
+        emptyIconLayer.frame = CGRect(
             x: ((w - iconSide) / 2.0).rounded(),
             y: iconY,
             width: iconSide,
             height: iconSide
         )
+        CATransaction.commit()
     }
 
     // MARK: UI Construction
@@ -338,11 +383,6 @@ public final class FloatingBarViewController: NSViewController {
         permissionBannerContainer.wantsLayer = true
         permissionBannerContainer.layer?.masksToBounds = true
         permissionBannerContainer.isHidden = true
-        permissionNoticeView.onAction = { [weak self] in
-            self?.onOpenAccessibilitySettings?()
-        }
-        permissionNoticeView.actionButton.toolTip = "打开 系统设置 › 隐私与安全性 › 辅助功能"
-        permissionBannerContainer.addSubview(permissionNoticeView)
 
         listView.onRowClicked = { [weak self] row in
             guard let self, row >= 0, row < self.displayedEntries.count else { return }
@@ -374,19 +414,23 @@ public final class FloatingBarViewController: NSViewController {
         emptyStateView.layer?.masksToBounds = true
         emptyStateView.isHidden = true
 
-        emptyIconView.setAccessibilityElement(false)
+        emptyIconLayer.contentsGravity = .resizeAspect
+        emptyIconLayer.contentsScale = 2.0
+        emptyStateView.layer?.addSublayer(emptyIconLayer)
 
-        emptyTitleLabel.font = NSFont.systemFont(ofSize: 13, weight: .regular)
-        emptyTitleLabel.textColor = .secondaryLabelColor
-        emptyTitleLabel.alignment = .center
-        emptyTitleLabel.lineBreakMode = .byTruncatingTail
+        emptyTitleLayer.contentsScale = 2.0
+        emptyTitleLayer.alignmentMode = .center
+        emptyTitleLayer.truncationMode = .end
+        emptyTitleLayer.isWrapped = false
+        emptyTitleLayer.font = Self.emptyTitleFont
+        emptyTitleLayer.fontSize = Self.emptyTitleFont.pointSize
+        emptyStateView.layer?.addSublayer(emptyTitleLayer)
 
         emptyActionButton.pillCornerRadius = 6
-        emptyActionButton.target = self
-        emptyActionButton.action = #selector(handleEmptyActionClicked)
+        emptyActionButton.onAction = { [weak self] in
+            self?.handleEmptyActionClicked()
+        }
 
-        emptyStateView.addSubview(emptyIconView)
-        emptyStateView.addSubview(emptyTitleLabel)
         emptyStateView.addSubview(emptyActionButton)
 
         updateEmptyStateCopy()
@@ -427,8 +471,10 @@ public final class FloatingBarViewController: NSViewController {
         CATransaction.commit()
 
         headerView.refreshAppearance()
+        filterStripView.refreshAppearance()
         footerView.refreshAppearance()
-        permissionNoticeView.viewDidChangeEffectiveAppearance()
+        _permissionNoticeView?.viewDidChangeEffectiveAppearance()
+        emptyActionButton.viewDidChangeEffectiveAppearance()
         updateEmptyStateCopy()
         listView.refreshAppearance()
     }
@@ -438,20 +484,25 @@ public final class FloatingBarViewController: NSViewController {
         let glyph: FOSVectorGlyph
         if !trimmedQuery.isEmpty {
             glyph = .magnifyingGlass
-            emptyTitleLabel.stringValue = "没有匹配「\(trimmedQuery)」的文件夹"
+            emptyTitleText = "没有匹配「\(trimmedQuery)」的文件夹"
             emptyActionButton.setPillTitle("清除搜索")
         } else if activeSourceFilter != .all {
             glyph = .filterCircle
-            emptyTitleLabel.stringValue = "「\(activeSourceFilter.title)」中没有已打开的文件夹"
+            emptyTitleText = "「\(activeSourceFilter.title)」中没有已打开的文件夹"
             emptyActionButton.setPillTitle("显示全部")
         } else {
             glyph = .folderOutline
-            emptyTitleLabel.stringValue = "未发现已打开的文件夹"
+            emptyTitleText = "未发现已打开的文件夹"
             emptyActionButton.setPillTitle("添加常用文件夹…")
         }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
-            emptyIconView.cgImage = glyph.cgImage(size: 26, tintColor: .tertiaryLabelColor)
+            emptyIconLayer.contents = glyph.cgImage(size: 26, tintColor: .tertiaryLabelColor)
+            emptyTitleLayer.string = emptyTitleText
+            emptyTitleLayer.foregroundColor = NSColor.secondaryLabelColor.cgColor
         }
+        CATransaction.commit()
         if !emptyStateView.isHidden {
             layoutEmptyStateSubviews()
         }
@@ -459,7 +510,7 @@ public final class FloatingBarViewController: NSViewController {
 
     // MARK: Actions
 
-    @objc private func handleEmptyActionClicked() {
+    private func handleEmptyActionClicked() {
         if !currentQueryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             onClearQueryRequested?()
         } else if activeSourceFilter != .all {

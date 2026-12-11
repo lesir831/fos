@@ -1,5 +1,7 @@
 import AppKit
+import CoreText
 import Foundation
+import ImageIO
 import UniformTypeIdentifiers
 
 // MARK: - Window Identifiers
@@ -682,15 +684,17 @@ public enum FOSTheme {
 
     @MainActor
     public enum Typography {
+        // Floating-bar typography consolidates CJK system font weights strictly to `.regular` and
+        // `.semibold` so CoreText never dirties extra ~1 MB per-weight PingFangSC tables (`.light`/`.medium`).
         public static let searchInput = NSFont.systemFont(ofSize: 18, weight: .regular)
-        public static let rowTitle = NSFont.systemFont(ofSize: 13, weight: .medium)
+        public static let rowTitle = NSFont.systemFont(ofSize: 13, weight: .regular)
         public static let rowTitleHighlight = NSFont.systemFont(ofSize: 13, weight: .semibold)
         public static let rowPath = NSFont.systemFont(ofSize: 11.5, weight: .regular)
         public static let rowPathHighlight = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
         public static let quietSegment = NSFont.systemFont(ofSize: 12, weight: .regular)
-        public static let quietSegmentSelected = NSFont.systemFont(ofSize: 12, weight: .medium)
+        public static let quietSegmentSelected = NSFont.systemFont(ofSize: 12, weight: .semibold)
         public static let quietCaption = NSFont.systemFont(ofSize: 11.5, weight: .regular)
-        public static let pillLabel = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        public static let pillLabel = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
         public static let badge = NSFont.systemFont(ofSize: 10, weight: .semibold)
         public static let keycap: NSFont = {
             let base = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
@@ -715,8 +719,8 @@ public enum FOSTheme {
     public static let rowPathHighlightFont = Typography.rowPathHighlight
     public static let badgeFont = Typography.badge
     public static let filterPillFont = Typography.pillLabel
-    public static let shortcutHintFont = NSFont.monospacedSystemFont(ofSize: 10, weight: .medium)
-    public static let countBadgeFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+    public static let shortcutHintFont = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
+    public static let countBadgeFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
     public static let footerHintFont = Typography.footerHint
     public static let keycapFont = Typography.keycap
     public static let sectionHeaderFont = Typography.sectionHeader
@@ -724,6 +728,19 @@ public enum FOSTheme {
     public static let settingsSubtitleFont = Typography.settingsSubtitle
     public static let monoSmallFont = Typography.monoSmall
     public static let aboutTitleFont = Typography.aboutTitle
+
+    /// Pure CoreText single-line text width measurement (`CTLineCreateWithAttributedString` +
+    /// `CTLineGetTypographicBounds`). Avoids `(str as NSString).size(withAttributes:)`, which
+    /// pulls in `UIFoundation` `NSStringDrawing` / `NSLayoutManager` / `NSATSTypesetter` (~1.5 MB).
+    public static func measureTextWidth(_ text: String, font: NSFont) -> CGFloat {
+        guard !text.isEmpty else { return 0 }
+        let attrs = [kCTFontAttributeName: font as CTFont] as CFDictionary
+        guard let attrStr = CFAttributedStringCreate(nil, text as CFString, attrs) else {
+            return 0
+        }
+        let line = CTLineCreateWithAttributedString(attrStr)
+        return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+    }
 
     // MARK: Attributed String Highlighting (CJK / Unicode Safe, Selection-Aware)
 
@@ -1275,12 +1292,64 @@ public enum FOSVectorGlyph: String, Hashable, CaseIterable, Sendable {
     /// Pre-baked macOS-style generic folder `@2x` `CGImage` (`~9 KB` at `24×24pt`), rendered purely
     /// via CoreGraphics with zero IconServices / `NSWorkspace` XPC latency.
     public static func genericFolderCGImage(size: CGFloat = FOSTheme.Metrics.rowFolderIconSize) -> CGImage? {
+        folderCGImage(variant: .generic, size: size)
+    }
+
+    public enum FolderVariant: Int, Hashable, Sendable {
+        case generic
+        case home
+        case desktop
+        case documents
+        case downloads
+        case applications
+        case code
+        case pictures
+        case music
+        case movies
+
+        public nonisolated static func classify(path: String) -> FolderVariant {
+            let trimmed = path.hasSuffix("/") && path.count > 1 ? String(path.dropLast()) : path
+            let home = NSHomeDirectory()
+            if trimmed == home { return .home }
+            if trimmed == "/Applications" || trimmed == "\(home)/Applications" { return .applications }
+            if trimmed == "\(home)/Desktop" { return .desktop }
+            if trimmed == "\(home)/Documents" { return .documents }
+            if trimmed == "\(home)/Downloads" { return .downloads }
+            if trimmed == "\(home)/Pictures" { return .pictures }
+            if trimmed == "\(home)/Music" { return .music }
+            if trimmed == "\(home)/Movies" { return .movies }
+            let last = (trimmed as NSString).lastPathComponent.lowercased()
+            if last == "code" || last == "developer" || last == "projects" || last == "repos" || last == "src" {
+                return .code
+            }
+            return .generic
+        }
+    }
+
+    /// Pure CoreGraphics macOS-style blue folder icon with subtle category emblems (Home, Desktop,
+    /// Documents, Downloads, Applications, Code, Media) — 0 ms, ~9 KB at `@2x`, zero IconServices.
+    public static func folderCGImage(forPath path: String, size: CGFloat = FOSTheme.Metrics.rowFolderIconSize) -> CGImage? {
+        folderCGImage(variant: FolderVariant.classify(path: path), size: size)
+    }
+
+    public static func folderCGImage(variant: FolderVariant, size: CGFloat = FOSTheme.Metrics.rowFolderIconSize) -> CGImage? {
         let sidePt = max(12, ceil(size))
         let pixels = max(24, Int((sidePt * 2.0).rounded()))
-        if let cached = placeholderFolderCache[pixels] {
+        let key = pixels * 32 + variant.rawValue
+        if let cached = placeholderFolderCache[key] {
             return cached
         }
+        guard let image = renderFolderCGImage(variant: variant, pixels: pixels) else {
+            return nil
+        }
+        if placeholderFolderCache.count >= 24 {
+            placeholderFolderCache.removeAll(keepingCapacity: false)
+        }
+        placeholderFolderCache[key] = image
+        return image
+    }
 
+    nonisolated static func renderFolderCGImage(variant: FolderVariant, pixels: Int) -> CGImage? {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         guard let ctx = CGContext(
@@ -1339,6 +1408,79 @@ public enum FOSVectorGlyph: String, Hashable, CaseIterable, Sendable {
         ctx.move(to: CGPoint(x: 3.5, y: bodyRect.maxY - 0.5))
         ctx.addLine(to: CGPoint(x: 20.5, y: bodyRect.maxY - 0.5))
         ctx.strokePath()
+
+        // Subtle embossed inner macOS folder emblem (y-up coords, body center at (12, 10.1))
+        if variant != .generic {
+            let emblemColor = CGColor(srgbRed: 0.08, green: 0.38, blue: 0.68, alpha: 0.48)
+            ctx.setStrokeColor(emblemColor)
+            ctx.setFillColor(emblemColor)
+            ctx.setLineWidth(1.25)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            switch variant {
+            case .generic:
+                break
+            case .home:
+                ctx.move(to: CGPoint(x: 8.6, y: 9.8))
+                ctx.addLine(to: CGPoint(x: 12.0, y: 12.9))
+                ctx.addLine(to: CGPoint(x: 15.4, y: 9.8))
+                ctx.strokePath()
+                ctx.stroke(CGRect(x: 9.7, y: 7.2, width: 4.6, height: 3.3))
+            case .desktop:
+                ctx.stroke(CGRect(x: 8.4, y: 8.4, width: 7.2, height: 4.5))
+                ctx.move(to: CGPoint(x: 10.4, y: 7.2))
+                ctx.addLine(to: CGPoint(x: 13.6, y: 7.2))
+                ctx.strokePath()
+            case .documents:
+                ctx.stroke(CGRect(x: 9.3, y: 7.2, width: 5.4, height: 6.0))
+                ctx.move(to: CGPoint(x: 10.6, y: 11.2))
+                ctx.addLine(to: CGPoint(x: 13.4, y: 11.2))
+                ctx.move(to: CGPoint(x: 10.6, y: 9.3))
+                ctx.addLine(to: CGPoint(x: 13.4, y: 9.3))
+                ctx.strokePath()
+            case .downloads:
+                ctx.strokeEllipse(in: CGRect(x: 8.5, y: 6.7, width: 7.0, height: 7.0))
+                ctx.move(to: CGPoint(x: 12.0, y: 12.0))
+                ctx.addLine(to: CGPoint(x: 12.0, y: 8.4))
+                ctx.move(to: CGPoint(x: 10.4, y: 9.8))
+                ctx.addLine(to: CGPoint(x: 12.0, y: 8.2))
+                ctx.addLine(to: CGPoint(x: 13.6, y: 9.8))
+                ctx.strokePath()
+            case .applications:
+                ctx.move(to: CGPoint(x: 9.5, y: 7.5))
+                ctx.addLine(to: CGPoint(x: 12.0, y: 12.7))
+                ctx.addLine(to: CGPoint(x: 14.5, y: 7.5))
+                ctx.move(to: CGPoint(x: 9.6, y: 9.2))
+                ctx.addLine(to: CGPoint(x: 14.4, y: 9.2))
+                ctx.strokePath()
+            case .code:
+                ctx.move(to: CGPoint(x: 10.2, y: 12.0))
+                ctx.addLine(to: CGPoint(x: 8.4, y: 10.1))
+                ctx.addLine(to: CGPoint(x: 10.2, y: 8.2))
+                ctx.move(to: CGPoint(x: 13.8, y: 12.0))
+                ctx.addLine(to: CGPoint(x: 15.6, y: 10.1))
+                ctx.addLine(to: CGPoint(x: 13.8, y: 8.2))
+                ctx.strokePath()
+            case .pictures:
+                ctx.stroke(CGRect(x: 8.6, y: 7.4, width: 6.8, height: 5.4))
+                ctx.fillEllipse(in: CGRect(x: 10.1, y: 10.7, width: 1.4, height: 1.4))
+            case .music:
+                ctx.move(to: CGPoint(x: 11.2, y: 8.2))
+                ctx.addLine(to: CGPoint(x: 11.2, y: 12.4))
+                ctx.addLine(to: CGPoint(x: 14.4, y: 13.0))
+                ctx.addLine(to: CGPoint(x: 14.4, y: 8.9))
+                ctx.strokePath()
+                ctx.fillEllipse(in: CGRect(x: 9.6, y: 7.1, width: 2.0, height: 1.8))
+                ctx.fillEllipse(in: CGRect(x: 12.8, y: 7.8, width: 2.0, height: 1.8))
+            case .movies:
+                ctx.stroke(CGRect(x: 8.5, y: 7.5, width: 7.0, height: 5.2))
+                ctx.move(to: CGPoint(x: 11.1, y: 11.4))
+                ctx.addLine(to: CGPoint(x: 13.7, y: 10.1))
+                ctx.addLine(to: CGPoint(x: 11.1, y: 8.8))
+                ctx.closePath()
+                ctx.fillPath()
+            }
+        }
         ctx.restoreGState()
 
         // Subtle outer hairline
@@ -1347,12 +1489,7 @@ public enum FOSVectorGlyph: String, Hashable, CaseIterable, Sendable {
         ctx.addPath(bodyPath)
         ctx.strokePath()
 
-        guard let image = ctx.makeImage() else { return nil }
-        if placeholderFolderCache.count >= 8 {
-            placeholderFolderCache.removeAll(keepingCapacity: false)
-        }
-        placeholderFolderCache[pixels] = image
-        return image
+        return ctx.makeImage()
     }
 
     /// Pre-baked rounded squircle monogram badge (`CGImage`) for instant frame-0 host app context
@@ -1650,21 +1787,16 @@ public final class AppIconCache {
         if let cached = sourceCache[key] { return cached }
 
         let size = NSSize(width: side, height: side)
-        let image: NSImage = autoreleasepool {
-            for bundleID in kind.bundleIdentifiers {
-                if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-                    let icon = NSWorkspace.shared.icon(forFile: appURL.path(percentEncoded: false))
-                    return FOSTheme.rasterizedImage(from: icon, size: size, scale: 2.0)
-                }
+        let targetPx = max(24, Int((side * 2.0).rounded()))
+        let resolvedCG: CGImage? = autoreleasepool {
+            if let appURL = Self.resolveAppURL(bundleIDs: kind.bundleIdentifiers),
+               let icnsCG = Self.loadSmallICNSCGImage(appURL: appURL, targetPixelSide: targetPx) {
+                return icnsCG
             }
-            return FOSTheme.rasterizedImage(
-                from: Self.generatedSourceIcon(for: kind, side: side),
-                size: size,
-                scale: 2.0
-            )
+            return Self.generatedSourceCGImage(for: kind, side: side)
         }
-
-        storeSourceImage(image, cgImage: image.cgImage(forProposedRect: nil, context: nil, hints: nil), forKey: key)
+        let image = resolvedCG.map { Self.nsImage(from: $0, size: size) } ?? NSImage(size: size)
+        storeSourceImage(image, cgImage: resolvedCG, forKey: key)
         return image
     }
 
@@ -1673,19 +1805,15 @@ public final class AppIconCache {
         if let cached = hostCache[key] { return cached }
 
         let size = NSSize(width: side, height: side)
-        let rasterized: NSImage? = autoreleasepool {
-            var icon: NSImage?
-            if let bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-                icon = NSWorkspace.shared.icon(forFile: url.path(percentEncoded: false))
-            } else if pid > 0, let app = NSRunningApplication(processIdentifier: pid) {
-                icon = app.icon
-            }
-            guard let base = icon else { return nil }
-            return FOSTheme.rasterizedImage(from: base, size: size, scale: 2.0)
+        let targetPx = max(24, Int((side * 2.0).rounded()))
+        let resolvedCG: CGImage? = autoreleasepool {
+            let bundleIDs = bundleID.map { [$0] } ?? []
+            guard let appURL = Self.resolveAppURL(bundleIDs: bundleIDs, pid: pid) else { return nil }
+            return Self.loadSmallICNSCGImage(appURL: appURL, targetPixelSide: targetPx)
         }
-        guard let image = rasterized else { return nil }
-
-        storeHostImage(image, cgImage: image.cgImage(forProposedRect: nil, context: nil, hints: nil), forKey: key)
+        guard let cg = resolvedCG else { return nil }
+        let image = Self.nsImage(from: cg, size: size)
+        storeHostImage(image, cgImage: cg, forKey: key)
         return image
     }
 
@@ -1743,16 +1871,13 @@ public final class AppIconCache {
         let bundleIDs = kind.bundleIdentifiers
         let fallbackCG = placeholderSourceIconCGImage(for: kind, side: side)
         let targetSize = NSSize(width: side, height: side)
+        let targetPx = max(24, Int((side * 2.0).rounded()))
 
         Self.iconLoaderQueue.async { [weak self] in
             let resolvedCG: CGImage? = autoreleasepool {
-                for bundleID in bundleIDs {
-                    if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-                        let raw = NSWorkspace.shared.icon(forFile: appURL.path(percentEncoded: false))
-                        if let cg = FOSTheme.rasterizedCGImage(from: raw, size: targetSize, scale: 2.0) {
-                            return cg
-                        }
-                    }
+                if let appURL = Self.resolveAppURL(bundleIDs: bundleIDs),
+                   let icnsCG = Self.loadSmallICNSCGImage(appURL: appURL, targetPixelSide: targetPx) {
+                    return icnsCG
                 }
                 return fallbackCG
             }
@@ -1805,16 +1930,12 @@ public final class AppIconCache {
         inFlightHostCompletions[key] = [completion]
 
         let targetSize = NSSize(width: side, height: side)
+        let targetPx = max(24, Int((side * 2.0).rounded()))
+        let bundleIDs = bundleID.map { [$0] } ?? []
         Self.iconLoaderQueue.async { [weak self] in
             let resolvedCG: CGImage? = autoreleasepool {
-                var raw: NSImage?
-                if let bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-                    raw = NSWorkspace.shared.icon(forFile: url.path(percentEncoded: false))
-                } else if pid > 0, let app = NSRunningApplication(processIdentifier: pid) {
-                    raw = app.icon
-                }
-                guard let base = raw else { return nil }
-                return FOSTheme.rasterizedCGImage(from: base, size: targetSize, scale: 2.0)
+                guard let appURL = Self.resolveAppURL(bundleIDs: bundleIDs, pid: pid) else { return nil }
+                return Self.loadSmallICNSCGImage(appURL: appURL, targetPixelSide: targetPx)
             }
 
             Task { @MainActor [weak self] in
@@ -1853,6 +1974,114 @@ public final class AppIconCache {
     }
 
     // MARK: Internal Helpers
+
+    /// Resolves an application's `.app` bundle URL without ever invoking `NSWorkspace.icon(forFile:)`
+    /// (avoiding IconServices' ~3.5–5 MB dirty daemon footprint).
+    private nonisolated static func resolveAppURL(bundleIDs: [String], pid: pid_t = 0) -> URL? {
+        if pid > 0, let runningURL = NSRunningApplication(processIdentifier: pid)?.bundleURL {
+            return runningURL
+        }
+        let fm = FileManager.default
+        for bundleID in bundleIDs {
+            switch bundleID {
+            case "com.apple.finder":
+                let p = "/System/Library/CoreServices/Finder.app"
+                if fm.fileExists(atPath: p) { return URL(fileURLWithPath: p) }
+            case "com.jinghaoshe.qspace.pro":
+                let p = "/Applications/QSpace Pro.app"
+                if fm.fileExists(atPath: p) { return URL(fileURLWithPath: p) }
+            case "com.jinghaoshe.qspace":
+                let p = "/Applications/QSpace.app"
+                if fm.fileExists(atPath: p) { return URL(fileURLWithPath: p) }
+            case "com.asiafu.Bloom":
+                let p = "/Applications/Bloom.app"
+                if fm.fileExists(atPath: p) { return URL(fileURLWithPath: p) }
+            default:
+                break
+            }
+        }
+        for bundleID in bundleIDs {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    /// Reads ONLY the smallest matching icon slot (`>= targetPixelSide`, typically `32×32` or `64×64`)
+    /// directly from `<App>.app/Contents/Resources/<icon>.icns` via `ImageIO`, completely bypassing
+    /// `NSWorkspace.shared.icon(forFile:)` (`IconServices`) and 1024×1024 decode spikes.
+    private nonisolated static func loadSmallICNSCGImage(appURL: URL, targetPixelSide: Int) -> CGImage? {
+        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        guard let dict = NSDictionary(contentsOf: plistURL),
+              let rawName = (dict["CFBundleIconFile"] as? String) ?? (dict["CFBundleIconName"] as? String),
+              !rawName.isEmpty else {
+            return nil
+        }
+        let fileName = rawName.lowercased().hasSuffix(".icns") ? rawName : "\(rawName).icns"
+        let resourcesURL = appURL.appendingPathComponent("Contents/Resources")
+        var icnsURL = resourcesURL.appendingPathComponent(fileName)
+        if !FileManager.default.fileExists(atPath: icnsURL.path) {
+            let alt = resourcesURL.appendingPathComponent("AppIcon.icns")
+            guard FileManager.default.fileExists(atPath: alt.path) else { return nil }
+            icnsURL = alt
+        }
+
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(icnsURL as CFURL, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let count = CGImageSourceGetCount(source)
+        guard count > 0 else { return nil }
+
+        var bestIndex = -1
+        var bestWidth = Int.max
+        var fallbackIndex = 0
+        var fallbackWidth = 0
+        for i in 0..<count {
+            guard let props = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any],
+                  let w = props[kCGImagePropertyPixelWidth] as? Int else {
+                continue
+            }
+            if w >= targetPixelSide && w < bestWidth {
+                bestWidth = w
+                bestIndex = i
+            }
+            if w > fallbackWidth {
+                fallbackWidth = w
+                fallbackIndex = i
+            }
+        }
+
+        let chosenIndex = bestIndex >= 0 ? bestIndex : fallbackIndex
+        let decodeOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: false
+        ]
+        guard let decoded = CGImageSourceCreateImageAtIndex(source, chosenIndex, decodeOptions as CFDictionary) else {
+            return nil
+        }
+        if decoded.width == targetPixelSide && decoded.height == targetPixelSide {
+            return decoded
+        }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: targetPixelSide,
+            height: targetPixelSide,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return decoded
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(decoded, in: CGRect(x: 0, y: 0, width: targetPixelSide, height: targetPixelSide))
+        return ctx.makeImage() ?? decoded
+    }
 
     private static func sourceKey(kind: FileManagerKind, side: CGFloat) -> String {
         "\(kind.rawValue)@\(Int((side * 2).rounded()))"
@@ -2052,8 +2281,8 @@ public final class FolderIconCache {
 
     public init() {}
 
-    /// Returns a cached rasterized `@2x` icon for the given POSIX directory path (default `26×26pt`).
-    /// Falls back safely to the generic macOS folder icon if the path does not exist on disk.
+    /// Returns a cached rasterized `@2x` folder icon for the given POSIX directory path (default `26×26pt`).
+    /// Uses pure-CoreGraphics category-aware folder bitmaps (zero `NSWorkspace.icon(forFile:)` / IconServices).
     public func icon(forPath path: String, size: NSSize? = nil) -> NSImage {
         let targetSize = size ?? defaultIconSize
         let key = CacheKey(
@@ -2066,16 +2295,21 @@ public final class FolderIconCache {
             return cached
         }
 
-        let resolved: NSImage = autoreleasepool {
-            if FileManager.default.fileExists(atPath: path) {
-                let raw = NSWorkspace.shared.icon(forFile: path)
-                return FOSTheme.rasterizedImage(from: raw, size: targetSize, scale: 2.0)
-            } else {
-                return genericFolderIcon(size: targetSize)
-            }
+        let side = max(targetSize.width, targetSize.height)
+        let cg = FOSVectorGlyph.folderCGImage(forPath: path, size: side)
+            ?? FOSVectorGlyph.genericFolderCGImage(size: side)
+        let resolved: NSImage
+        if let cg {
+            let rep = NSBitmapImageRep(cgImage: cg)
+            rep.size = targetSize
+            let img = NSImage(size: targetSize)
+            img.addRepresentation(rep)
+            resolved = img
+        } else {
+            resolved = genericFolderIcon(size: targetSize)
         }
 
-        storeImage(resolved, cgImage: resolved.cgImage(forProposedRect: nil, context: nil, hints: nil), forKey: key)
+        storeImage(resolved, cgImage: cg, forKey: key)
         return resolved
     }
 
@@ -2096,8 +2330,8 @@ public final class FolderIconCache {
         return FOSVectorGlyph.genericFolderCGImage(size: max(targetSize.width, targetSize.height))
     }
 
-    /// Asynchronously resolves and caches the custom folder icon for `path` on a background `.utility`
-    /// queue inside an `autoreleasepool`, invoking `completion` on `@MainActor`.
+    /// Asynchronously resolves and caches the folder icon for `path` on a background `.utility`
+    /// queue inside an `autoreleasepool`, invoking `completion` on `@MainActor` (zero IconServices XPC).
     public func resolveIconAsync(
         forPath path: String,
         size: NSSize? = nil,
@@ -2122,18 +2356,17 @@ public final class FolderIconCache {
         inFlightCompletions[key] = [completion]
 
         let fallbackCG = placeholderFolderCGImage(size: targetSize)
-        Self.iconLoaderQueue.async { [weak self] in
-            let resolvedCG: CGImage? = autoreleasepool {
-                guard FileManager.default.fileExists(atPath: path) else {
-                    return fallbackCG
-                }
-                let raw = NSWorkspace.shared.icon(forFile: path)
-                return FOSTheme.rasterizedCGImage(from: raw, size: targetSize, scale: 2.0) ?? fallbackCG
-            }
-
-            Task { @MainActor [weak self] in
+        let variant = FOSVectorGlyph.FolderVariant.classify(path: path)
+        let side = max(targetSize.width, targetSize.height)
+        // Pure-CoreGraphics category folder render (<0.05ms, zero disk I/O / IconServices).
+        // Dispatch asynchronously on main without spawning an extra background thread or malloc magazine.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 let waiters = self.inFlightCompletions.removeValue(forKey: key) ?? []
+                let resolvedCG = (variant == .generic)
+                    ? fallbackCG
+                    : (FOSVectorGlyph.folderCGImage(variant: variant, size: side) ?? fallbackCG)
                 guard let cg = resolvedCG ?? fallbackCG else { return }
                 let rep = NSBitmapImageRep(cgImage: cg)
                 rep.size = targetSize

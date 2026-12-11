@@ -27,11 +27,11 @@ public final class FolderCellView: NSView {
     public private(set) var isPressed: Bool = false
 
     private let capsuleLayer = CALayer()
-    private let iconView = LayerIconView()
-    private let titleField = NSTextField(labelWithString: "")
-    private let pathField = NSTextField(labelWithString: "")
+    private let iconLayer = CALayer()
+    private let titleLayer = CATextLayer()
+    private let pathLayer = CATextLayer()
     private let sourceIcons = FOSSourceIconStackView()
-    private let favoriteButton = FOSHoverPillButton(style: .iconOnly, tracksOutsideKeyWindow: true)
+    private let favoriteButton = FOSLayerButton(style: .iconOnly, tracksHover: false)
     private let shortcutKeycap = FOSKeycapView(text: "⌘1", size: .mini)
 
     private var currentScoredEntry: ScoredFolderEntry?
@@ -40,14 +40,37 @@ public final class FolderCellView: NSView {
     private var isFavoriteEntry: Bool = false
     private var lastRenderedStarFavoriteState: Bool?
     private var iconLoadGeneration: UInt64 = 0
+    private var cachedFolderIconCGImage: CGImage?
+    private var renderedTitleStorage: NSAttributedString?
+    private var renderedPathStorage: NSAttributedString?
+    private var hasRenderedText: Bool = false
+    private var measuredTitleWidth: CGFloat = 0
+    private var measuredPathWidth: CGFloat = 0
+
+    private static let titleLineHeight: CGFloat = max(
+        16,
+        ceil(FOSTheme.rowTitleFont.ascender - FOSTheme.rowTitleFont.descender + FOSTheme.rowTitleFont.leading)
+    )
+    private static let pathLineHeight: CGFloat = max(
+        14,
+        ceil(FOSTheme.rowPathFont.ascender - FOSTheme.rowPathFont.descender + FOSTheme.rowPathFont.leading)
+    )
 
     // Internal test accessors
-    var folderIconView: NSView { iconView }
-    var titleTextField: NSTextField { titleField }
-    var pathTextField: NSTextField { pathField }
-    var favoriteStarButton: FOSHoverPillButton { favoriteButton }
-    var renderedTitleAttributedString: NSAttributedString { titleField.attributedStringValue }
-    var renderedPathAttributedString: NSAttributedString { pathField.attributedStringValue }
+    var folderIconFrame: NSRect { iconLayer.frame }
+    var titleFrame: NSRect { titleLayer.frame }
+    var pathFrame: NSRect { pathLayer.frame }
+    var favoriteStarButton: FOSLayerButton { favoriteButton }
+    var renderedTitleAttributedString: NSAttributedString {
+        if let attr = renderedTitleStorage { return attr }
+        guard let entry = currentScoredEntry?.entry else { return NSAttributedString() }
+        return NSAttributedString(string: entry.displayName, attributes: [.font: FOSTheme.rowTitleFont])
+    }
+    var renderedPathAttributedString: NSAttributedString {
+        if let attr = renderedPathStorage { return attr }
+        guard let entry = currentScoredEntry?.entry else { return NSAttributedString() }
+        return NSAttributedString(string: entry.abbreviatedPath, attributes: [.font: FOSTheme.rowPathFont])
+    }
     var favoriteButtonAlpha: CGFloat { favoriteButton.alphaValue }
     var favoriteButtonAccessibilityLabel: String? { favoriteButton.accessibilityLabel() }
     var sourceIconsView: FOSSourceIconStackView { sourceIcons }
@@ -90,7 +113,23 @@ public final class FolderCellView: NSView {
         isSelected = false
         isHovered = false
         isPressed = false
+        hasRenderedText = false
+        measuredTitleWidth = 0
+        measuredPathWidth = 0
+        renderedTitleStorage = nil
+        renderedPathStorage = nil
+        cachedFolderIconCGImage = nil
         iconLoadGeneration &+= 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        iconLayer.contents = nil
+        titleLayer.string = nil
+        titleLayer.contents = nil
+        pathLayer.string = nil
+        pathLayer.contents = nil
+        CATransaction.commit()
+        sourceIcons.purgeTransientBackings()
+        shortcutKeycap.purgeTransientBacking()
         updateCapsuleAppearance(animated: false)
     }
 
@@ -107,26 +146,28 @@ public final class FolderCellView: NSView {
         capsuleLayer.backgroundColor = NSColor.clear.cgColor
         layer?.addSublayer(capsuleLayer)
 
-        iconView.setAccessibilityElement(false)
+        iconLayer.contentsGravity = .resizeAspect
+        iconLayer.contentsScale = 2.0
+        layer?.addSublayer(iconLayer)
 
-        titleField.maximumNumberOfLines = 1
-        titleField.lineBreakMode = .byTruncatingTail
-        titleField.allowsDefaultTighteningForTruncation = true
+        titleLayer.contentsScale = 2.0
+        titleLayer.isWrapped = false
+        titleLayer.truncationMode = .end
+        layer?.addSublayer(titleLayer)
 
-        pathField.maximumNumberOfLines = 1
-        pathField.lineBreakMode = .byTruncatingMiddle
-        pathField.allowsDefaultTighteningForTruncation = true
+        pathLayer.contentsScale = 2.0
+        pathLayer.isWrapped = false
+        pathLayer.truncationMode = .middle
+        layer?.addSublayer(pathLayer)
 
         favoriteButton.pillCornerRadius = 6
-        favoriteButton.target = self
-        favoriteButton.action = #selector(handleFavoriteButtonClicked)
+        favoriteButton.onAction = { [weak self] in
+            self?.handleFavoriteButtonClicked()
+        }
         favoriteButton.toolTip = "收藏 / 取消收藏 (⌘D)"
 
         shortcutKeycap.look = .ghost
 
-        addSubview(iconView)
-        addSubview(titleField)
-        addSubview(pathField)
         addSubview(favoriteButton)
         addSubview(sourceIcons)
         addSubview(shortcutKeycap)
@@ -144,21 +185,6 @@ public final class FolderCellView: NSView {
         let starSide = FOSTheme.Metrics.rowStarSlotSize
         let keycapWidth = FOSTheme.Metrics.rowKeycapWidth
 
-        // Inset continuous capsule [8, width - 8]
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        let insetRect = bounds.insetBy(dx: FOSTheme.Metrics.rowHorizontalInset, dy: 1)
-        capsuleLayer.frame = (insetRect.width > 0 && insetRect.height > 0) ? insetRect : .zero
-        CATransaction.commit()
-
-        // Left folder icon column: minX = 16pt, centerX = 28pt
-        iconView.frame = NSRect(
-            x: inset,
-            y: ((h - iconSide) / 2.0).rounded(),
-            width: iconSide,
-            height: iconSide
-        )
-
         // Trailing shortcut column: fixed 28pt ending at width - 16pt
         let keycapHeight = shortcutKeycap.size.height
         let keycapX = w - inset - keycapWidth
@@ -168,6 +194,7 @@ public final class FolderCellView: NSView {
             width: keycapWidth,
             height: keycapHeight
         )
+        shortcutKeycap.layout()
 
         // Source app icons stack anchored 10pt left of shortcut column
         let iconsWidth = sourceIcons.isHidden ? 0 : ceil(sourceIcons.intrinsicContentSize.width)
@@ -179,6 +206,7 @@ public final class FolderCellView: NSView {
             width: iconsWidth,
             height: iconsHeight
         )
+        sourceIcons.layout()
 
         // Favorite star slot: 8pt left of source icons (or directly left of shortcut gap when no source icons)
         let favGap: CGFloat = sourceIcons.isHidden ? 0 : 8
@@ -189,26 +217,33 @@ public final class FolderCellView: NSView {
             width: starSide,
             height: starSide
         )
+        favoriteButton.layout()
 
-        // Title + Path stacked vertically with 1pt gap, visual leading strictly at 48pt
-        let titleH = max(16, ceil(titleField.intrinsicContentSize.height))
-        let pathH = max(14, ceil(pathField.intrinsicContentSize.height))
+        // Title + Path stacked vertically with 1pt gap, visual leading strictly at 48pt (zero alignmentRectInsets).
+        // Clamp each CATextLayer width tightly to its measured text width so CoreAnimation never allocates
+        // full-row ~110 KB @2x backing bitmaps for empty trailing whitespace.
+        let titleH = Self.titleLineHeight
+        let pathH = Self.pathLineHeight
         let totalTextH = titleH + 1 + pathH
         let blockMinY = ((h - totalTextH) / 2.0).rounded()
-
         let textMaxVisualX = max(textLeading + 40, favX - 10)
+        let maxTextWidth = max(0, textMaxVisualX - textLeading)
+        let titleW = measuredTitleWidth > 0 ? min(maxTextWidth, ceil(measuredTitleWidth) + 4) : maxTextWidth
+        let pathW = measuredPathWidth > 0 ? min(maxTextWidth, ceil(measuredPathWidth) + 4) : maxTextWidth
 
-        let titleLeftInset = titleField.alignmentRectInsets.left
-        let titleRightInset = titleField.alignmentRectInsets.right
-        let titleX = textLeading - titleLeftInset
-        let titleWidth = max(0, textMaxVisualX - textLeading + titleLeftInset + titleRightInset)
-        titleField.frame = NSRect(x: titleX, y: blockMinY + pathH + 1, width: titleWidth, height: titleH)
-
-        let pathLeftInset = pathField.alignmentRectInsets.left
-        let pathRightInset = pathField.alignmentRectInsets.right
-        let pathX = textLeading - pathLeftInset
-        let pathWidth = max(0, textMaxVisualX - textLeading + pathLeftInset + pathRightInset)
-        pathField.frame = NSRect(x: pathX, y: blockMinY, width: pathWidth, height: pathH)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let insetRect = bounds.insetBy(dx: FOSTheme.Metrics.rowHorizontalInset, dy: 1)
+        capsuleLayer.frame = (insetRect.width > 0 && insetRect.height > 0) ? insetRect : .zero
+        iconLayer.frame = CGRect(
+            x: inset,
+            y: ((h - iconSide) / 2.0).rounded(),
+            width: iconSide,
+            height: iconSide
+        )
+        titleLayer.frame = CGRect(x: textLeading, y: blockMinY + pathH + 1, width: titleW, height: titleH)
+        pathLayer.frame = CGRect(x: textLeading, y: blockMinY, width: pathW, height: pathH)
+        CATransaction.commit()
     }
 
     public func configure(
@@ -232,15 +267,15 @@ public final class FolderCellView: NSView {
 
         // Zero-blocking folder icon: hit RAM cache synchronously or show pre-baked placeholder
         // immediately (<0.05ms) and resolve custom NSWorkspace icon off the main thread.
-        if pathChanged || iconView.cgImage == nil {
+        if pathChanged || cachedFolderIconCGImage == nil {
             iconLoadGeneration &+= 1
             let generation = iconLoadGeneration
             let iconSide = FOSTheme.Metrics.rowFolderIconSize
             let iconSize = NSSize(width: iconSide, height: iconSide)
             if let cachedCG = FolderIconCache.shared.cachedIconCGImage(forPath: entry.path, size: iconSize) {
-                iconView.cgImage = cachedCG
+                setFolderIconCGImage(cachedCG)
             } else {
-                iconView.cgImage = FolderIconCache.shared.placeholderFolderCGImage(size: iconSize)
+                setFolderIconCGImage(FolderIconCache.shared.placeholderFolderCGImage(size: iconSize))
                 let targetPath = entry.path
                 FolderIconCache.shared.resolveIconAsync(forPath: targetPath, size: iconSize) { [weak self] resolvedCG in
                     guard let self,
@@ -248,7 +283,7 @@ public final class FolderCellView: NSView {
                           self.currentEntryPath == targetPath else {
                         return
                     }
-                    self.iconView.cgImage = resolvedCG
+                    self.setFolderIconCGImage(resolvedCG)
                 }
             }
         }
@@ -289,7 +324,7 @@ public final class FolderCellView: NSView {
         }
 
         let textChanged = (previousEntry != scoredEntry)
-        if textChanged || titleField.stringValue.isEmpty {
+        if textChanged || !hasRenderedText {
             renderHighlightedText()
         }
         updateDynamicStyling(animated: false, forceStarIconRefresh: false)
@@ -359,39 +394,91 @@ public final class FolderCellView: NSView {
         }
     }
 
+    private func setFolderIconCGImage(_ cgImage: CGImage?) {
+        cachedFolderIconCGImage = cgImage
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        iconLayer.contents = cgImage
+        CATransaction.commit()
+    }
+
     private func renderHighlightedText() {
         guard let scoredEntry = currentScoredEntry else {
-            titleField.stringValue = ""
-            pathField.stringValue = ""
+            renderedTitleStorage = nil
+            renderedPathStorage = nil
+            hasRenderedText = false
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            titleLayer.string = nil
+            pathLayer.string = nil
+            CATransaction.commit()
             return
         }
 
         let entry = scoredEntry.entry
+        hasRenderedText = true
+        measuredTitleWidth = FOSTheme.measureTextWidth(
+            entry.displayName,
+            font: scoredEntry.displayNameMatchedRanges.isEmpty ? FOSTheme.rowTitleFont : FOSTheme.rowTitleHighlightFont
+        )
+        measuredPathWidth = FOSTheme.measureTextWidth(
+            entry.abbreviatedPath,
+            font: scoredEntry.abbreviatedPathMatchedRanges.isEmpty ? FOSTheme.rowPathFont : FOSTheme.rowPathHighlightFont
+        )
+        needsLayout = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            titleField.attributedStringValue = FOSTheme.highlightedAttributedString(
-                text: entry.displayName,
-                matchedRanges: scoredEntry.displayNameMatchedRanges,
-                baseFont: FOSTheme.rowTitleFont,
-                highlightFont: FOSTheme.rowTitleHighlightFont,
-                baseColor: .labelColor,
-                highlightColor: FOSTheme.matchEmphasisColor,
-                highlightBackground: nil,
-                underlineMatches: false,
-                lineBreakMode: .byTruncatingTail
-            )
+            let resolvedLabelColor = NSColor(cgColor: NSColor.labelColor.cgColor) ?? .labelColor
+            let resolvedSecondaryColor = NSColor(cgColor: NSColor.secondaryLabelColor.cgColor) ?? .secondaryLabelColor
 
-            pathField.attributedStringValue = FOSTheme.highlightedAttributedString(
-                text: entry.abbreviatedPath,
-                matchedRanges: scoredEntry.abbreviatedPathMatchedRanges,
-                baseFont: FOSTheme.rowPathFont,
-                highlightFont: FOSTheme.rowPathHighlightFont,
-                baseColor: .secondaryLabelColor,
-                highlightColor: FOSTheme.matchEmphasisColor,
-                highlightBackground: nil,
-                underlineMatches: false,
-                lineBreakMode: .byTruncatingMiddle
-            )
+            if scoredEntry.displayNameMatchedRanges.isEmpty {
+                renderedTitleStorage = nil
+                titleLayer.font = FOSTheme.rowTitleFont
+                titleLayer.fontSize = FOSTheme.rowTitleFont.pointSize
+                titleLayer.foregroundColor = resolvedLabelColor.cgColor
+                titleLayer.string = entry.displayName
+            } else {
+                let resolvedMatchColor = NSColor(cgColor: FOSTheme.matchEmphasisColor.cgColor) ?? FOSTheme.matchEmphasisColor
+                let titleAttr = FOSTheme.highlightedAttributedString(
+                    text: entry.displayName,
+                    matchedRanges: scoredEntry.displayNameMatchedRanges,
+                    baseFont: FOSTheme.rowTitleFont,
+                    highlightFont: FOSTheme.rowTitleHighlightFont,
+                    baseColor: resolvedLabelColor,
+                    highlightColor: resolvedMatchColor,
+                    highlightBackground: nil,
+                    underlineMatches: false,
+                    lineBreakMode: .byTruncatingTail
+                )
+                renderedTitleStorage = titleAttr
+                titleLayer.string = titleAttr
+            }
+
+            if scoredEntry.abbreviatedPathMatchedRanges.isEmpty {
+                renderedPathStorage = nil
+                pathLayer.font = FOSTheme.rowPathFont
+                pathLayer.fontSize = FOSTheme.rowPathFont.pointSize
+                pathLayer.foregroundColor = resolvedSecondaryColor.cgColor
+                pathLayer.string = entry.abbreviatedPath
+            } else {
+                let resolvedMatchColor = NSColor(cgColor: FOSTheme.matchEmphasisColor.cgColor) ?? FOSTheme.matchEmphasisColor
+                let pathAttr = FOSTheme.highlightedAttributedString(
+                    text: entry.abbreviatedPath,
+                    matchedRanges: scoredEntry.abbreviatedPathMatchedRanges,
+                    baseFont: FOSTheme.rowPathFont,
+                    highlightFont: FOSTheme.rowPathHighlightFont,
+                    baseColor: resolvedSecondaryColor,
+                    highlightColor: resolvedMatchColor,
+                    highlightBackground: nil,
+                    underlineMatches: false,
+                    lineBreakMode: .byTruncatingMiddle
+                )
+                renderedPathStorage = pathAttr
+                pathLayer.string = pathAttr
+            }
         }
+        CATransaction.commit()
     }
 
     private func updateDynamicStyling(animated: Bool, forceStarIconRefresh: Bool) {
@@ -656,6 +743,15 @@ public final class QuickJumpListView: NSView {
         setHoveredRow(-1, animated: false)
     }
 
+    /// Releases cached CoreAnimation backing bitmaps from pooled rows during idle maintenance
+    /// while keeping the row views allocated for instant ~2–5 ms re-show.
+    func purgeTransientBackings() {
+        for rowView in rowPool {
+            rowView.prepareForReuse()
+            rowView.isHidden = true
+        }
+    }
+
     public func setScrollOffset(_ newOffset: Int) {
         let clamped = min(max(0, newOffset), maxScrollOffset)
         guard clamped != scrollOffset else { return }
@@ -727,12 +823,21 @@ public final class QuickJumpListView: NSView {
 
     public override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        setHoveredRow(entryIndex(at: point), animated: true)
+        let rowIndex = entryIndex(at: point)
+        setHoveredRow(rowIndex, animated: true)
+        for rowView in rowPool where !rowView.isHidden {
+            let localPt = rowView.convert(event.locationInWindow, from: nil)
+            let isOverStar = rowView.favoriteStarButton.alphaValue > 0.01 && rowView.favoriteStarButton.frame.contains(localPt)
+            rowView.favoriteStarButton.setExternalHovered(isOverStar)
+        }
         super.mouseMoved(with: event)
     }
 
     public override func mouseExited(with event: NSEvent) {
         setHoveredRow(-1, animated: true)
+        for rowView in rowPool {
+            rowView.favoriteStarButton.setExternalHovered(false)
+        }
         super.mouseExited(with: event)
     }
 
@@ -806,7 +911,7 @@ public final class QuickJumpListView: NSView {
                 current = node.superview
                 continue
             }
-            if node is NSControl {
+            if node is NSControl || node is FOSLayerButton {
                 return true
             }
             current = node.superview
