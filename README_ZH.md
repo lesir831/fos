@@ -112,3 +112,9 @@ swift ./scripts/generate_dmg_background.swift --version 1.1.0
 - 可通过 `--sign-identity <name-or-sha1>` 或环境变量 `FOS_SIGN_IDENTITY` 覆盖签名身份，或传入 `--adhoc` 显式进行本地 ad-hoc 签名（`-`）。若钥匙串中不存在 `Developer ID Application` 证书且未指定签名身份，脚本会发出警告并回退到 ad-hoc 签名。
 - Developer ID 构建会对 `FOS.app` 使用 `--force --deep --options runtime --timestamp --entitlements Resources/FOS.entitlements` 签名，并对最终 `.dmg` 使用 `--force --timestamp` 签名。
 - 两个脚本均会执行签名校验（`codesign --verify --deep --strict`），输出 `Authority=`、`TeamIdentifier=` 与 `flags=`，并严格校验二进制仅包含 `arm64` 架构（`lipo -archs`）。
+
+---
+
+## 开源协议
+
+本项目基于 [MIT 协议](LICENSE) 开源。

@@ -112,3 +112,9 @@ swift ./scripts/generate_dmg_background.swift --version 1.1.0
 - Override the signing identity with `--sign-identity <name-or-sha1>` or the `FOS_SIGN_IDENTITY` environment variable, or pass `--adhoc` for explicit local ad-hoc signing (`-`). If no `Developer ID Application` certificate is present in the keychain and no explicit identity was requested, the scripts fall back to ad-hoc signing with a warning.
 - Developer ID builds sign `FOS.app` with `--force --deep --options runtime --timestamp --entitlements Resources/FOS.entitlements` (Hardened Runtime + Apple secure timestamp) and sign the final `.dmg` with `--force --timestamp`.
 - Both scripts verify signatures (`codesign --verify --deep --strict`), print `Authority=`, `TeamIdentifier=`, and `flags=`, and enforce strict `arm64`-only binaries (`lipo -archs`).
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
