@@ -251,6 +251,9 @@ public final class QuickJumpSearchField: NSView, @preconcurrency NSTextInputClie
         return didResign
     }
 
+    var placeholderLayerForTesting: CATextLayer { placeholderLayer }
+    var textLayerForTesting: CATextLayer { textLayer }
+
     private var isPurgedIdle: Bool = false
 
     public func clearUndoHistoryIfIdle() {
@@ -259,7 +262,11 @@ public final class QuickJumpSearchField: NSView, @preconcurrency NSTextInputClie
         isPurgedIdle = true
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        // Clear BOTH `.string` and `.contents` so CATextLayer never short-circuits re-rasterization
+        // when the identical string is re-assigned on the next show().
+        textLayer.string = nil
         textLayer.contents = nil
+        placeholderLayer.string = nil
         placeholderLayer.contents = nil
         CATransaction.commit()
     }
@@ -267,7 +274,7 @@ public final class QuickJumpSearchField: NSView, @preconcurrency NSTextInputClie
     func ensureRenderedAfterIdlePurge() {
         guard isPurgedIdle else { return }
         isPurgedIdle = false
-        updateRenderedContent()
+        updateRenderedContent(forceDisplay: true)
     }
 
     // MARK: Mouse Selection
@@ -557,7 +564,8 @@ public final class QuickJumpSearchField: NSView, @preconcurrency NSTextInputClie
         updateRenderedContent()
     }
 
-    private func updateRenderedContent() {
+    private func updateRenderedContent(forceDisplay: Bool = false) {
+        let needsForceDisplay = forceDisplay || isPurgedIdle
         isPurgedIdle = false
         let w = bounds.width
         let h = bounds.height
@@ -580,6 +588,9 @@ public final class QuickJumpSearchField: NSView, @preconcurrency NSTextInputClie
             placeholderLayer.foregroundColor = resolvedPlaceholder.cgColor
             let placeholderW = min(max(0, w), ceil(FOSTheme.measureTextWidth(placeholderString, font: font)) + 4)
             placeholderLayer.frame = CGRect(x: 0, y: textY, width: placeholderW, height: lineH)
+            if needsForceDisplay && !hasText {
+                placeholderLayer.setNeedsDisplay()
+            }
 
             textLayer.isHidden = !hasText
             if hasText {
@@ -602,6 +613,9 @@ public final class QuickJumpSearchField: NSView, @preconcurrency NSTextInputClie
                     textLayer.font = font
                     textLayer.fontSize = font.pointSize
                     textLayer.foregroundColor = resolvedLabel.cgColor
+                }
+                if needsForceDisplay {
+                    textLayer.setNeedsDisplay()
                 }
             } else {
                 textLayer.string = nil

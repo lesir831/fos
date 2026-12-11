@@ -2,7 +2,241 @@ import AppKit
 import Foundation
 import QuartzCore
 
-// MARK: - Pooled Lean Folder Row View (Manual Layout, CALayer Capsule & Icons, Zero Auto Layout, Zero SF Symbols)
+// MARK: - Pure CALayer Row Accessories (Zero Child NSViews / Zero _NSViewLayoutAux per Row)
+
+/// Pure `CALayer` source-app icon cluster hosted directly on `FolderCellView.layer` (eliminates
+/// 8–12 `FOSSourceIconStackView` `NSView`s and their layout aux/constraints from the row pool).
+@MainActor
+final class RowSourceIconsLayerGroup {
+    let containerLayer = CALayer()
+    private(set) var kinds: [FileManagerKind] = []
+    let iconSide: CGFloat = FOSTheme.Metrics.sourceAppIconSize
+    let overlap: CGFloat = FOSTheme.Metrics.sourceAppIconOverlap
+
+    private var iconLayers: [CALayer] = []
+    private var configGeneration: UInt64 = 0
+
+    var isHidden: Bool {
+        get { containerLayer.isHidden }
+        set { containerLayer.isHidden = newValue }
+    }
+
+    var frame: NSRect {
+        get { containerLayer.frame }
+        set {
+            containerLayer.frame = newValue
+            layoutIconLayers()
+        }
+    }
+
+    var intrinsicWidth: CGFloat {
+        guard !kinds.isEmpty else { return 0 }
+        let step = iconSide - overlap
+        return iconSide + CGFloat(kinds.count - 1) * step
+    }
+
+    var intrinsicContentSize: NSSize {
+        NSSize(width: intrinsicWidth, height: iconSide)
+    }
+
+    var primaryIconRectInRow: NSRect {
+        let local = iconRect(at: 0)
+        return NSRect(
+            x: containerLayer.frame.origin.x + local.origin.x,
+            y: containerLayer.frame.origin.y + local.origin.y,
+            width: local.width,
+            height: local.height
+        )
+    }
+
+    init() {
+        containerLayer.masksToBounds = false
+    }
+
+    func iconRect(at index: Int) -> NSRect {
+        guard kinds.indices.contains(index) else { return .zero }
+        let step = iconSide - overlap
+        let totalWidth = containerLayer.bounds.width > 0 ? containerLayer.bounds.width : intrinsicWidth
+        let originX = totalWidth - iconSide - CGFloat(index) * step
+        let originY = ((containerLayer.bounds.height > 0 ? containerLayer.bounds.height : iconSide) - iconSide) / 2.0
+        return NSRect(x: originX, y: originY.rounded(), width: iconSide, height: iconSide)
+    }
+
+    func configure(kinds newKinds: [FileManagerKind]) {
+        kinds = newKinds
+        configGeneration &+= 1
+        let generation = configGeneration
+
+        while iconLayers.count < newKinds.count {
+            let sub = CALayer()
+            sub.contentsGravity = .resizeAspect
+            sub.contentsScale = 2.0
+            containerLayer.addSublayer(sub)
+            iconLayers.append(sub)
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (i, sublayer) in iconLayers.enumerated() {
+            if i < newKinds.count {
+                let kind = newKinds[i]
+                sublayer.isHidden = false
+                sublayer.zPosition = CGFloat(newKinds.count - i)
+                if let cached = AppIconCache.shared.cachedSourceIconCGImage(for: kind, side: iconSide) {
+                    sublayer.contents = cached
+                } else {
+                    sublayer.contents = AppIconCache.shared.placeholderSourceIconCGImage(for: kind, side: iconSide)
+                    AppIconCache.shared.resolveSourceIconAsync(for: kind, side: iconSide) { [weak self, weak sublayer] resolvedCG in
+                        guard let self, let sublayer, self.configGeneration == generation else { return }
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        sublayer.contents = resolvedCG
+                        CATransaction.commit()
+                    }
+                }
+            } else {
+                sublayer.isHidden = true
+                sublayer.contents = nil
+            }
+        }
+        layoutIconLayers()
+        CATransaction.commit()
+    }
+
+    func layoutIconLayers() {
+        for index in 0..<kinds.count where index < iconLayers.count {
+            iconLayers[index].frame = iconRect(at: index)
+        }
+    }
+
+    func purgeTransientBackings() {
+        kinds = []
+        configGeneration &+= 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for sub in iconLayers {
+            sub.contents = nil
+            sub.isHidden = true
+        }
+        containerLayer.isHidden = true
+        CATransaction.commit()
+    }
+}
+
+/// Pure `CALayer` + `CATextLayer` mini shortcut keycap hosted directly on `FolderCellView.layer`
+/// (eliminates 8–12 `FOSKeycapView` `NSView`s and their layout aux/constraints from the row pool).
+@MainActor
+final class RowKeycapLayerGroup {
+    let capLayer = CALayer()
+    private let textLayer = CATextLayer()
+
+    private(set) var text: String = ""
+    private(set) var isEmphasized: Bool = false
+    var look: FOSKeycapView.Look = .ghost
+
+    private var cachedTextWidth: CGFloat = 0
+    private static let keycapHeight: CGFloat = FOSKeycapView.Size.mini.height
+    private static let keycapFont: NSFont = FOSKeycapView.Size.mini.font
+    private static let lineHeight: CGFloat = max(
+        10,
+        ceil(keycapFont.ascender - keycapFont.descender + keycapFont.leading)
+    )
+
+    var isHidden: Bool {
+        get { capLayer.isHidden }
+        set { capLayer.isHidden = newValue }
+    }
+
+    var frame: NSRect {
+        get { capLayer.frame }
+        set {
+            capLayer.frame = newValue
+            let clampedH = min(newValue.height, Self.lineHeight)
+            textLayer.frame = CGRect(
+                x: 0,
+                y: ((newValue.height - clampedH) / 2.0).rounded(),
+                width: newValue.width,
+                height: clampedH
+            )
+        }
+    }
+
+    var labelFrameInRow: NSRect {
+        NSRect(
+            x: capLayer.frame.origin.x + textLayer.frame.origin.x,
+            y: capLayer.frame.origin.y + textLayer.frame.origin.y,
+            width: textLayer.frame.width,
+            height: textLayer.frame.height
+        )
+    }
+
+    var intrinsicContentSize: NSSize {
+        NSSize(
+            width: max(FOSKeycapView.Size.mini.minWidth, ceil(cachedTextWidth) + FOSKeycapView.Size.mini.horizontalPadding * 2),
+            height: Self.keycapHeight
+        )
+    }
+
+    init() {
+        capLayer.cornerRadius = FOSKeycapView.Size.mini.cornerRadius
+        capLayer.cornerCurve = .continuous
+        capLayer.masksToBounds = true
+        capLayer.borderWidth = 0
+
+        textLayer.contentsScale = 2.0
+        textLayer.alignmentMode = .center
+        textLayer.truncationMode = .none
+        textLayer.isWrapped = false
+        textLayer.font = Self.keycapFont
+        textLayer.fontSize = Self.keycapFont.pointSize
+        capLayer.addSublayer(textLayer)
+    }
+
+    func setText(_ newText: String, isEmphasized: Bool, appearance: NSAppearance) {
+        let changed = (self.text != newText)
+        self.text = newText
+        self.isEmphasized = isEmphasized
+        if changed {
+            cachedTextWidth = newText.isEmpty ? 0 : ceil(FOSTheme.measureTextWidth(newText, font: Self.keycapFont))
+        }
+        applyAppearance(appearance)
+    }
+
+    func applyAppearance(_ appearance: NSAppearance) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        appearance.performAsCurrentDrawingAppearance {
+            let fill: NSColor
+            if look == .ghost {
+                fill = .clear
+            } else {
+                fill = isEmphasized ? FOSTheme.flatKeycapOnSelectionFillColor : FOSTheme.flatKeycapFillColor
+            }
+            let textColor: NSColor = (look == .ghost) ? .tertiaryLabelColor : .secondaryLabelColor
+            capLayer.backgroundColor = fill.cgColor
+            textLayer.string = text
+            textLayer.foregroundColor = textColor.cgColor
+            if !text.isEmpty {
+                textLayer.setNeedsDisplay()
+            }
+        }
+        CATransaction.commit()
+    }
+
+    func purgeTransientBacking() {
+        text = ""
+        isEmphasized = false
+        cachedTextWidth = 0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        textLayer.string = nil
+        textLayer.contents = nil
+        capLayer.backgroundColor = NSColor.clear.cgColor
+        CATransaction.commit()
+    }
+}
+
+// MARK: - Pooled Lean Folder Row View (Manual Layout, Pure CALayer Accessories, Zero Auto Layout, Zero SF Symbols)
 
 /// Alias highlighting the ultra-lean pooled row architecture used by `QuickJumpListView`.
 public typealias LeanFolderRowView = FolderCellView
@@ -10,11 +244,11 @@ public typealias LeanFolderRowView = FolderCellView
 /// Quiet `44pt` pooled folder row view (pure manual frame layout, zero Auto Layout constraints,
 /// zero `NSTableRowView` wrapper, zero SF Symbols, zero synchronous IconServices XPC):
 /// - Inset continuous-curve `CALayer` capsule (`8pt` horizontal inset, `9pt` radius, no border)
-/// - `24pt` folder icon via `CALayer.contents = CGImage` (instant pre-baked placeholder + async custom icon)
-/// - `13pt` medium title + `11.5pt` secondary middle-truncated path with quiet accent fuzzy highlights
-/// - `CALayer`-backed source-app icon cluster (Finder / Bloom / QSpace), overlapped leftward
-/// - Pure-CoreGraphics vector favorite star (amber when favorited; faint outline on hover only)
-/// - `⌘N` shortcut keycap: ghost at rest, flat fill on selected/hovered row (zero layout shift)
+/// - `24pt` folder icon via `CALayer.contents = CGImage`
+/// - `13pt` title + `11.5pt` secondary middle-truncated path via tight `CATextLayer`s
+/// - Pure-`CALayer` source-app icon cluster (Finder / Bloom / QSpace), overlapped leftward
+/// - Pure-CoreGraphics vector favorite star `FOSLayerButton` (amber when favorited; faint outline on hover only)
+/// - Pure-`CALayer` `⌘N` shortcut keycap: ghost at rest, flat fill on selected/hovered row (zero layout shift)
 @MainActor
 public final class FolderCellView: NSView {
     public static let reuseIdentifier = NSUserInterfaceItemIdentifier("FOSFolderCellView")
@@ -30,9 +264,9 @@ public final class FolderCellView: NSView {
     private let iconLayer = CALayer()
     private let titleLayer = CATextLayer()
     private let pathLayer = CATextLayer()
-    private let sourceIcons = FOSSourceIconStackView()
+    private let sourceIcons = RowSourceIconsLayerGroup()
     private let favoriteButton = FOSLayerButton(style: .iconOnly, tracksHover: false)
-    private let shortcutKeycap = FOSKeycapView(text: "⌘1", size: .mini)
+    private let shortcutKeycap = RowKeycapLayerGroup()
 
     private var currentScoredEntry: ScoredFolderEntry?
     private var currentEntryPath: String?
@@ -60,6 +294,8 @@ public final class FolderCellView: NSView {
     var folderIconFrame: NSRect { iconLayer.frame }
     var titleFrame: NSRect { titleLayer.frame }
     var pathFrame: NSRect { pathLayer.frame }
+    var titleLayerForTesting: CATextLayer { titleLayer }
+    var pathLayerForTesting: CATextLayer { pathLayer }
     var favoriteStarButton: FOSLayerButton { favoriteButton }
     var renderedTitleAttributedString: NSAttributedString {
         if let attr = renderedTitleStorage { return attr }
@@ -73,8 +309,8 @@ public final class FolderCellView: NSView {
     }
     var favoriteButtonAlpha: CGFloat { favoriteButton.alphaValue }
     var favoriteButtonAccessibilityLabel: String? { favoriteButton.accessibilityLabel() }
-    var sourceIconsView: FOSSourceIconStackView { sourceIcons }
-    var shortcutKeycapView: FOSKeycapView { shortcutKeycap }
+    var sourceIconsView: RowSourceIconsLayerGroup { sourceIcons }
+    var shortcutKeycapView: RowKeycapLayerGroup { shortcutKeycap }
     var capsuleCornerRadius: CGFloat { capsuleLayer.cornerRadius }
     var capsuleCornerCurve: CALayerCornerCurve { capsuleLayer.cornerCurve }
     var capsuleBorderWidth: CGFloat { capsuleLayer.borderWidth }
@@ -167,10 +403,10 @@ public final class FolderCellView: NSView {
         favoriteButton.toolTip = "收藏 / 取消收藏 (⌘D)"
 
         shortcutKeycap.look = .ghost
+        layer?.addSublayer(sourceIcons.containerLayer)
+        layer?.addSublayer(shortcutKeycap.capLayer)
 
         addSubview(favoriteButton)
-        addSubview(sourceIcons)
-        addSubview(shortcutKeycap)
     }
 
     public override func layout() {
@@ -186,27 +422,13 @@ public final class FolderCellView: NSView {
         let keycapWidth = FOSTheme.Metrics.rowKeycapWidth
 
         // Trailing shortcut column: fixed 28pt ending at width - 16pt
-        let keycapHeight = shortcutKeycap.size.height
+        let keycapHeight = FOSKeycapView.Size.mini.height
         let keycapX = w - inset - keycapWidth
-        shortcutKeycap.frame = NSRect(
-            x: keycapX,
-            y: ((h - keycapHeight) / 2.0).rounded(),
-            width: keycapWidth,
-            height: keycapHeight
-        )
-        shortcutKeycap.layout()
 
         // Source app icons stack anchored 10pt left of shortcut column
-        let iconsWidth = sourceIcons.isHidden ? 0 : ceil(sourceIcons.intrinsicContentSize.width)
+        let iconsWidth = sourceIcons.isHidden ? 0 : ceil(sourceIcons.intrinsicWidth)
         let iconsHeight = FOSTheme.Metrics.sourceAppIconSize
         let iconsX = keycapX - 10 - iconsWidth
-        sourceIcons.frame = NSRect(
-            x: iconsX,
-            y: ((h - iconsHeight) / 2.0).rounded(),
-            width: iconsWidth,
-            height: iconsHeight
-        )
-        sourceIcons.layout()
 
         // Favorite star slot: 8pt left of source icons (or directly left of shortcut gap when no source icons)
         let favGap: CGFloat = sourceIcons.isHidden ? 0 : 8
@@ -240,6 +462,18 @@ public final class FolderCellView: NSView {
             y: ((h - iconSide) / 2.0).rounded(),
             width: iconSide,
             height: iconSide
+        )
+        shortcutKeycap.frame = NSRect(
+            x: keycapX,
+            y: ((h - keycapHeight) / 2.0).rounded(),
+            width: keycapWidth,
+            height: keycapHeight
+        )
+        sourceIcons.frame = NSRect(
+            x: iconsX,
+            y: ((h - iconsHeight) / 2.0).rounded(),
+            width: iconsWidth,
+            height: iconsHeight
         )
         titleLayer.frame = CGRect(x: textLeading, y: blockMinY + pathH + 1, width: titleW, height: titleH)
         pathLayer.frame = CGRect(x: textLeading, y: blockMinY, width: pathW, height: pathH)
@@ -314,12 +548,12 @@ public final class FolderCellView: NSView {
             shortcutKeycap.isHidden = false
             let shortcutText = "⌘\(rowIndex + 1)"
             if shortcutKeycap.text != shortcutText || shortcutKeycap.isEmphasized != isSelected {
-                shortcutKeycap.setText(shortcutText, isEmphasized: isSelected)
+                shortcutKeycap.setText(shortcutText, isEmphasized: isSelected, appearance: effectiveAppearance)
             }
         } else {
             shortcutKeycap.isHidden = true
             if !shortcutKeycap.text.isEmpty {
-                shortcutKeycap.setText("", isEmphasized: false)
+                shortcutKeycap.setText("", isEmphasized: false, appearance: effectiveAppearance)
             }
         }
 
@@ -477,6 +711,8 @@ public final class FolderCellView: NSView {
                 renderedPathStorage = pathAttr
                 pathLayer.string = pathAttr
             }
+            titleLayer.setNeedsDisplay()
+            pathLayer.setNeedsDisplay()
         }
         CATransaction.commit()
     }
@@ -485,11 +721,10 @@ public final class FolderCellView: NSView {
         if !shortcutKeycap.isHidden {
             let isActiveRow = isSelected || isHovered
             let targetLook: FOSKeycapView.Look = isActiveRow ? .flat : .ghost
-            if shortcutKeycap.look != targetLook {
+            let needsKeycapRefresh = forceStarIconRefresh || (shortcutKeycap.look != targetLook) || (shortcutKeycap.isEmphasized != isSelected)
+            if needsKeycapRefresh {
                 shortcutKeycap.look = targetLook
-            }
-            if shortcutKeycap.isEmphasized != isSelected {
-                shortcutKeycap.setText(shortcutKeycap.text, isEmphasized: isSelected)
+                shortcutKeycap.setText(shortcutKeycap.text, isEmphasized: isSelected, appearance: effectiveAppearance)
             }
         }
 

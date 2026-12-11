@@ -1440,17 +1440,20 @@ final class UIBuilderTests: XCTestCase {
         }
         XCTAssertGreaterThan(FolderIconCache.shared.cachedCount, 16)
 
-        // Hiding keeps the lean panel warm in RAM for instant ~2-5ms reopen and trims caches after delay.
+        // Hiding keeps the lean panel warm in RAM for rapid reopen, then detaches the WindowServer
+        // NSPanel backing & clears transient folder caches on idle maintenance while keeping VC warm.
         controller.hide()
         XCTAssertFalse(controller.isVisible)
-        XCTAssertTrue(controller.isPanelLoaded, "Lean panel should stay warm while hidden")
+        XCTAssertTrue(controller.isPanelLoaded, "Lean panel should stay warm immediately after hide")
         try? await Task.sleep(nanoseconds: 220_000_000)
-        XCTAssertTrue(controller.isPanelLoaded, "Idle maintenance trims caches without destroying warm panel")
-        XCTAssertLessThanOrEqual(FolderIconCache.shared.cachedCount, 16)
+        XCTAssertFalse(controller.isPanelLoaded, "Idle maintenance should detach hidden NSPanel backing to reclaim WindowServer RAM")
+        XCTAssertTrue(controller.isViewControllerLoaded, "Idle maintenance keeps pooled viewController warm for fast re-attach")
+        XCTAssertEqual(FolderIconCache.shared.cachedCount, 0)
 
-        // Explicit sleep reclamation tears down panel & clears icon caches completely.
+        // Explicit sleep reclamation tears down both panel and viewController & clears all caches.
         controller.reclaimIdleResources()
         XCTAssertFalse(controller.isPanelLoaded, "reclaimIdleResources must release panel on system/screen sleep")
+        XCTAssertFalse(controller.isViewControllerLoaded, "reclaimIdleResources must release viewController on system/screen sleep")
         XCTAssertEqual(FolderIconCache.shared.cachedCount, 0)
         XCTAssertEqual(AppIconCache.shared.cachedCount, 0)
 

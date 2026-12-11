@@ -32,8 +32,12 @@ public final class QuickJumpBarController: QuickJumpBarControlling {
     public private(set) var selectedIndex: Int = -1
     public private(set) var currentDialog: OpenSaveDialogInfo?
 
-    /// `true` when the floating `NSPanel` and `FloatingBarViewController` are currently resident in memory.
+    /// `true` when the floating `NSPanel` is currently attached in memory (released after 10s post-hide
+    /// idle maintenance to free WindowServer / CoreAnimation backing stores).
     public var isPanelLoaded: Bool { _panel != nil }
+
+    /// `true` when the lean `FloatingBarViewController` and pooled row hierarchy stay warm in RAM.
+    public var isViewControllerLoaded: Bool { _viewController != nil }
 
     /// Lazily materialized floating `NSPanel`. Accessing this property constructs the panel if not loaded.
     public var panel: FloatingBarPanel { ensurePanelLoaded().panel }
@@ -92,17 +96,31 @@ public final class QuickJumpBarController: QuickJumpBarControlling {
         viewController.layoutSubviews()
     }
 
-    /// Trims transient icon caches, releases any idle field editor undo/text buffers, and returns
-    /// freed malloc pages to macOS while keeping the lean floating panel warm for ~2–5 ms re-show.
+    /// Detaches and closes the hidden `FloatingBarPanel` (freeing WindowServer / CoreAnimation /
+    /// unmapped backdrop buffers ~0.9 MB) while keeping `_viewController` and its pooled rows warm
+    /// for ~3–5 ms re-attach on the next dialog open, and compacts transient caches.
     public func performIdleMaintenance() {
         idleMaintenanceTimer?.invalidate()
         idleMaintenanceTimer = nil
         guard !isVisible else { return }
 
-        _viewController?.purgeTransientLayerBackings()
+        if let viewController = _viewController {
+            viewController.surfaceView.setBackdropActive(false)
+            viewController.purgeTransientLayerBackings()
+        }
+        if let panel = _panel {
+            panel.onKeyDown = nil
+            panel.makeFirstResponder(nil)
+            panel.orderOut(nil)
+            panel.contentViewController = nil
+            panel.close()
+            _panel = nil
+        }
+
         CATransaction.flush()
-        FolderIconCache.shared.trimToIdleLimit(16)
-        AppIconCache.shared.trimToIdleLimit(maxHostEntries: 8)
+        FolderIconCache.shared.clear()
+        AppIconCache.shared.trimToIdleLimit(maxHostEntries: 2)
+        FOSTheme.clearStatusDotCache()
         malloc_zone_pressure_relief(nil, 0)
     }
 
@@ -134,26 +152,30 @@ public final class QuickJumpBarController: QuickJumpBarControlling {
 
     private func ensurePanelLoaded(replayEntries: Bool = true) -> (panel: FloatingBarPanel, viewController: FloatingBarViewController) {
         if let existingPanel = _panel, let existingVC = _viewController {
+            existingVC.surfaceView.setBackdropActive(true)
             return (existingPanel, existingVC)
         }
 
-        let vc = FloatingBarViewController()
+        let isNewViewController = (_viewController == nil)
+        let vc = _viewController ?? FloatingBarViewController()
         let newPanel = FloatingBarPanel()
         newPanel.contentViewController = vc
         _ = vc.view
+        vc.surfaceView.setBackdropActive(true)
 
         _panel = newPanel
         _viewController = vc
         bindCallbacks(panel: newPanel, viewController: vc)
 
-        // Replay persisted lightweight Swift state into the newly materialized view tree.
+        // Always sync lightweight Swift state (including `favoritePaths` — even during prewarm!)
+        // so pre-launch `updateFavoritePaths(...)` is never dropped before the first dialog opens.
         vc.setMaxVisibleRows(settings.maxVisibleRows)
         vc.setActiveSourceFilter(activeSourceFilter)
         vc.setQueryText(currentQuery)
         vc.setLoading(pendingLoading)
         vc.setStatusMessage(pendingStatusMessage, isError: pendingStatusIsError)
+        vc.updateFavoritePaths(favoritePaths, allEntries: replayEntries ? allEntries : nil)
         if replayEntries {
-            vc.updateFavoritePaths(favoritePaths, allEntries: allEntries)
             vc.updateDialogContext(currentDialog)
             if !allEntries.isEmpty || !displayedEntries.isEmpty {
                 vc.updateEntries(
@@ -162,6 +184,8 @@ public final class QuickJumpBarController: QuickJumpBarControlling {
                     selectedIndex: selectedIndex
                 )
             }
+        } else if !isNewViewController {
+            vc.headerView.setQueryText(currentQuery)
         }
 
         return (newPanel, vc)
@@ -203,8 +227,11 @@ public final class QuickJumpBarController: QuickJumpBarControlling {
         currentDialog = dialog
         currentQuery = query
 
-        let (panel, viewController) = ensurePanelLoaded()
+        let (panel, viewController) = ensurePanelLoaded(replayEntries: false)
         viewController.setMaxVisibleRows(settings.maxVisibleRows)
+        if viewController.favoritePaths != favoritePaths {
+            viewController.updateFavoritePaths(favoritePaths, allEntries: nil)
+        }
 
         if isNewDialog {
             activeSourceFilter = .all

@@ -92,6 +92,7 @@ public final class FloatingBarViewController: NSViewController {
         tracksHover: true
     )
 
+    var emptyTitleLayerForTesting: CATextLayer { emptyTitleLayer }
     var emptyTitleFrame: NSRect { emptyTitleLayer.frame }
     var emptyTitleIntrinsicWidth: CGFloat {
         ceil(FOSTheme.measureTextWidth(emptyTitleText, font: Self.emptyTitleFont))
@@ -221,6 +222,8 @@ public final class FloatingBarViewController: NSViewController {
         headerView.searchField.clearUndoHistoryIfIdle()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        // Clear BOTH `.string` and `.contents` so CATextLayer re-rasterizes cleanly on next show().
+        emptyTitleLayer.string = nil
         emptyTitleLayer.contents = nil
         emptyIconLayer.contents = nil
         CATransaction.commit()
@@ -501,6 +504,7 @@ public final class FloatingBarViewController: NSViewController {
             emptyIconLayer.contents = glyph.cgImage(size: 26, tintColor: .tertiaryLabelColor)
             emptyTitleLayer.string = emptyTitleText
             emptyTitleLayer.foregroundColor = NSColor.secondaryLabelColor.cgColor
+            emptyTitleLayer.setNeedsDisplay()
         }
         CATransaction.commit()
         if !emptyStateView.isHidden {

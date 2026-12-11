@@ -930,18 +930,18 @@ final class FloatingBarUITests: XCTestCase {
 
             // Favorite star slot sits cleanly to the LEFT of source app icons
             let starInRoot = cell.favoriteStarButton.convert(cell.favoriteStarButton.bounds, to: rootView)
-            let iconStackInRoot = cell.sourceIconsView.convert(cell.sourceIconsView.bounds, to: rootView)
+            let iconStackInRoot = cell.convert(cell.sourceIconsView.frame, to: rootView)
             XCTAssertLessThanOrEqual(starInRoot.maxX, iconStackInRoot.minX - 7.5, "Row \(row) star must sit >=8pt left of source icons")
 
             // Primary source app icon maxX in rootView
-            let primaryIconInRoot = cell.sourceIconsView.convert(cell.sourceIconsView.primaryIconRect, to: rootView)
+            let primaryIconInRoot = cell.convert(cell.sourceIconsView.primaryIconRectInRow, to: rootView)
             primaryAppIconMaxXs.append(primaryIconInRoot.maxX)
 
             // Keycap box maxX & keycap label centerX in rootView (.flat on selected/hovered rows 0 & 2, .ghost on idle rows 1,3,4,5)
             let expectedLook: FOSKeycapView.Look = (row == 0 || row == 2) ? .flat : .ghost
             XCTAssertEqual(cell.shortcutKeycapView.look, expectedLook, "Row \(row) keycap look")
-            let keycapInRoot = cell.shortcutKeycapView.convert(cell.shortcutKeycapView.bounds, to: rootView)
-            let keycapLabelInRoot = cell.shortcutKeycapView.convert(cell.shortcutKeycapView.labelFrame, to: rootView)
+            let keycapInRoot = cell.convert(cell.shortcutKeycapView.frame, to: rootView)
+            let keycapLabelInRoot = cell.convert(cell.shortcutKeycapView.labelFrameInRow, to: rootView)
             keycapMaxXs.append(keycapInRoot.maxX)
             keycapLabelCenterXs.append(keycapLabelInRoot.midX)
 
@@ -1235,5 +1235,77 @@ final class FloatingBarUITests: XCTestCase {
         )
         XCTAssertFalse(controller.panel.armSearchFieldForMouseDown(atWindowLocation: row0CenterInWindow))
         XCTAssertFalse(searchField.allowsAutomaticFirstResponder)
+    }
+
+    // MARK: - 12. Regression Guards: Prewarm Favorite Sync & Post-Idle CATextLayer Repaint
+
+    func testPrewarmPreservesPreviouslyConfiguredFavoritePathsOnFirstShow() {
+        let controller = makeController()
+        defer { controller.reclaimIdleResources() }
+
+        let targetPath = "/Users/lesir/code/fos"
+        // Simulate AppDelegate.applicationDidFinishLaunching syncing favorites BEFORE prewarmOffscreen().
+        controller.updateFavoritePaths([targetPath])
+        controller.prewarmOffscreen()
+        XCTAssertTrue(controller.isPanelLoaded)
+        XCTAssertFalse(controller.isVisible)
+
+        let finderEntry = ScoredFolderEntry(
+            entry: FolderEntry(url: URL(fileURLWithPath: targetPath, isDirectory: true), source: .finder, isActive: true),
+            score: 100
+        )
+        controller.show(attachedTo: makeDialog(), entries: [finderEntry], query: "")
+        controller.panel.layoutIfNeeded()
+
+        guard let row0 = controller.viewController.resultsListView.visibleRowView(forEntryIndex: 0) else {
+            return XCTFail("Expected visible row 0")
+        }
+        XCTAssertEqual(row0.favoriteButtonAlpha, 1.0, accuracy: 0.01, "Favorited Finder entry must show amber star immediately after prewarm")
+        XCTAssertEqual(row0.favoriteButtonAccessibilityLabel, "取消收藏")
+
+        // Filter strip favorite pill must count the live favorited Finder entry (not dimmed).
+        XCTAssertEqual(controller.viewController.filterStripView.button(for: .favorite)?.isDimmed, false)
+        XCTAssertEqual(controller.viewController.filterStripView.button(for: .favorite)?.badgeCount, 1)
+    }
+
+    func testIdleBackingPurgeCleanlyRepaintsPlaceholderEmptyStateAndRowsOnReshow() {
+        let controller = makeController()
+        defer { controller.reclaimIdleResources() }
+
+        let entries = makeEntries(count: 3)
+        controller.show(attachedTo: makeDialog(), entries: entries, query: "")
+        CATransaction.flush()
+
+        // Hide and run 10s idle maintenance (detaches NSPanel & clears transient CATextLayer strings/contents).
+        controller.hide()
+        controller.performIdleMaintenance()
+        XCTAssertFalse(controller.isPanelLoaded, "Idle maintenance should detach hidden NSPanel backing")
+        XCTAssertTrue(controller.isViewControllerLoaded, "Idle maintenance should keep viewController warm")
+
+        // 1. Re-show with empty entries & empty query: search placeholder AND empty state title must rasterize non-nil contents.
+        controller.show(attachedTo: makeDialog(windowNumber: 201), entries: [], query: "")
+        controller.panel.layoutIfNeeded()
+        CATransaction.flush()
+
+        let vc = controller.viewController
+        XCTAssertTrue(controller.isPanelLoaded)
+        XCTAssertNotNil(vc.searchField.placeholderLayerForTesting.string, "Search placeholder string must be restored after idle purge")
+        XCTAssertNotNil(vc.searchField.placeholderLayerForTesting.contents, "Search placeholder CATextLayer must re-rasterize backing contents")
+        XCTAssertNotNil(vc.emptyTitleLayerForTesting.string, "Empty state title string must be restored after idle purge")
+        XCTAssertNotNil(vc.emptyTitleLayerForTesting.contents, "Empty state title CATextLayer must re-rasterize backing contents")
+
+        // 2. Re-show with entries & query: search text AND row title/path layers must rasterize non-nil contents.
+        controller.show(attachedTo: makeDialog(windowNumber: 202), entries: entries, query: "fos")
+        controller.panel.layoutIfNeeded()
+        CATransaction.flush()
+
+        XCTAssertNotNil(vc.searchField.textLayerForTesting.string)
+        XCTAssertNotNil(vc.searchField.textLayerForTesting.contents, "Search text CATextLayer must rasterize backing contents")
+        if let row0 = vc.resultsListView.visibleRowView(forEntryIndex: 0) {
+            XCTAssertNotNil(row0.titleLayerForTesting.contents, "Row title CATextLayer must rasterize backing contents")
+            XCTAssertNotNil(row0.pathLayerForTesting.contents, "Row path CATextLayer must rasterize backing contents")
+        } else {
+            XCTFail("Expected visible row 0 after re-show")
+        }
     }
 }

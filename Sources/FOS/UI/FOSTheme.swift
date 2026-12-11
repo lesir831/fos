@@ -696,14 +696,7 @@ public enum FOSTheme {
         public static let quietCaption = NSFont.systemFont(ofSize: 11.5, weight: .regular)
         public static let pillLabel = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
         public static let badge = NSFont.systemFont(ofSize: 10, weight: .semibold)
-        public static let keycap: NSFont = {
-            let base = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-            if let rounded = base.fontDescriptor.withDesign(.rounded),
-               let font = NSFont(descriptor: rounded, size: 10.5) {
-                return font
-            }
-            return NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)
-        }()
+        public static let keycap = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
         public static let footerHint = NSFont.systemFont(ofSize: 11, weight: .regular)
         public static let sectionHeader = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
         public static let settingsTitle = NSFont.systemFont(ofSize: 13, weight: .medium)
@@ -719,8 +712,8 @@ public enum FOSTheme {
     public static let rowPathHighlightFont = Typography.rowPathHighlight
     public static let badgeFont = Typography.badge
     public static let filterPillFont = Typography.pillLabel
-    public static let shortcutHintFont = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
-    public static let countBadgeFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+    public static let shortcutHintFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
+    public static let countBadgeFont = NSFont.systemFont(ofSize: 10.5, weight: .regular)
     public static let footerHintFont = Typography.footerHint
     public static let keycapFont = Typography.keycap
     public static let sectionHeaderFont = Typography.sectionHeader
@@ -1775,7 +1768,7 @@ public final class AppIconCache {
     private var inFlightHostCompletions: [String: [@MainActor (CGImage?) -> Void]] = [:]
 
     public var cachedCount: Int {
-        sourceCache.count + hostCache.count
+        sourceKeyOrder.count + hostKeyOrder.count
     }
 
     public init() {}
@@ -1870,7 +1863,6 @@ public final class AppIconCache {
 
         let bundleIDs = kind.bundleIdentifiers
         let fallbackCG = placeholderSourceIconCGImage(for: kind, side: side)
-        let targetSize = NSSize(width: side, height: side)
         let targetPx = max(24, Int((side * 2.0).rounded()))
 
         Self.iconLoaderQueue.async { [weak self] in
@@ -1886,8 +1878,7 @@ public final class AppIconCache {
                 guard let self else { return }
                 let waiters = self.inFlightSourceCompletions.removeValue(forKey: key) ?? []
                 guard let cg = resolvedCG ?? fallbackCG else { return }
-                let img = Self.nsImage(from: cg, size: targetSize)
-                self.storeSourceImage(img, cgImage: cg, forKey: key)
+                self.storeSourceCGImage(cg, forKey: key)
                 for waiter in waiters {
                     waiter(cg)
                 }
@@ -1929,7 +1920,6 @@ public final class AppIconCache {
         }
         inFlightHostCompletions[key] = [completion]
 
-        let targetSize = NSSize(width: side, height: side)
         let targetPx = max(24, Int((side * 2.0).rounded()))
         let bundleIDs = bundleID.map { [$0] } ?? []
         Self.iconLoaderQueue.async { [weak self] in
@@ -1942,8 +1932,7 @@ public final class AppIconCache {
                 guard let self else { return }
                 let waiters = self.inFlightHostCompletions.removeValue(forKey: key) ?? []
                 if let cg = resolvedCG {
-                    let img = Self.nsImage(from: cg, size: targetSize)
-                    self.storeHostImage(img, cgImage: cg, forKey: key)
+                    self.storeHostCGImage(cg, forKey: key)
                 }
                 for waiter in waiters {
                     waiter(resolvedCG)
@@ -1954,7 +1943,7 @@ public final class AppIconCache {
 
     public func trimToIdleLimit(maxHostEntries limit: Int = 8) {
         let safeLimit = max(0, limit)
-        while hostCache.count > safeLimit, let oldest = hostKeyOrder.first {
+        while hostKeyOrder.count > safeLimit, let oldest = hostKeyOrder.first {
             hostKeyOrder.removeFirst()
             hostCache.removeValue(forKey: oldest)
             hostCGCache.removeValue(forKey: oldest)
@@ -2099,9 +2088,21 @@ public final class AppIconCache {
         return out
     }
 
+    private func storeSourceCGImage(_ cgImage: CGImage, forKey key: String) {
+        if sourceCGCache[key] == nil && sourceCache[key] == nil {
+            if sourceKeyOrder.count >= maxSourceEntries, let oldest = sourceKeyOrder.first {
+                sourceKeyOrder.removeFirst()
+                sourceCache.removeValue(forKey: oldest)
+                sourceCGCache.removeValue(forKey: oldest)
+            }
+            sourceKeyOrder.append(key)
+        }
+        sourceCGCache[key] = cgImage
+    }
+
     private func storeSourceImage(_ image: NSImage, cgImage: CGImage?, forKey key: String) {
-        if sourceCache[key] == nil {
-            if sourceCache.count >= maxSourceEntries, let oldest = sourceKeyOrder.first {
+        if sourceCache[key] == nil && sourceCGCache[key] == nil {
+            if sourceKeyOrder.count >= maxSourceEntries, let oldest = sourceKeyOrder.first {
                 sourceKeyOrder.removeFirst()
                 sourceCache.removeValue(forKey: oldest)
                 sourceCGCache.removeValue(forKey: oldest)
@@ -2114,9 +2115,21 @@ public final class AppIconCache {
         }
     }
 
+    private func storeHostCGImage(_ cgImage: CGImage, forKey key: String) {
+        if hostCGCache[key] == nil && hostCache[key] == nil {
+            if hostKeyOrder.count >= maxHostEntries, let oldest = hostKeyOrder.first {
+                hostKeyOrder.removeFirst()
+                hostCache.removeValue(forKey: oldest)
+                hostCGCache.removeValue(forKey: oldest)
+            }
+            hostKeyOrder.append(key)
+        }
+        hostCGCache[key] = cgImage
+    }
+
     private func storeHostImage(_ image: NSImage, cgImage: CGImage?, forKey key: String) {
-        if hostCache[key] == nil {
-            if hostCache.count >= maxHostEntries, let oldest = hostKeyOrder.first {
+        if hostCache[key] == nil && hostCGCache[key] == nil {
+            if hostKeyOrder.count >= maxHostEntries, let oldest = hostKeyOrder.first {
                 hostKeyOrder.removeFirst()
                 hostCache.removeValue(forKey: oldest)
                 hostCGCache.removeValue(forKey: oldest)
@@ -2276,7 +2289,7 @@ public final class FolderIconCache {
     private let defaultIconSize = NSSize(width: FOSTheme.Metrics.folderIconSize, height: FOSTheme.Metrics.folderIconSize)
 
     public var cachedCount: Int {
-        cache.count
+        keyOrder.count
     }
 
     public init() {}
@@ -2368,11 +2381,7 @@ public final class FolderIconCache {
                     ? fallbackCG
                     : (FOSVectorGlyph.folderCGImage(variant: variant, size: side) ?? fallbackCG)
                 guard let cg = resolvedCG ?? fallbackCG else { return }
-                let rep = NSBitmapImageRep(cgImage: cg)
-                rep.size = targetSize
-                let img = NSImage(size: targetSize)
-                img.addRepresentation(rep)
-                self.storeImage(img, cgImage: cg, forKey: key)
+                self.storeCGImage(cg, forKey: key)
                 for waiter in waiters {
                     waiter(cg)
                 }
@@ -2383,7 +2392,7 @@ public final class FolderIconCache {
     /// Trims oldest FIFO entries down to `limit` (default `16`) during post-hide idle maintenance.
     public func trimToIdleLimit(_ limit: Int = 16) {
         let safeLimit = max(0, limit)
-        while cache.count > safeLimit, let oldest = keyOrder.first {
+        while keyOrder.count > safeLimit, let oldest = keyOrder.first {
             keyOrder.removeFirst()
             cache.removeValue(forKey: oldest)
             cgCache.removeValue(forKey: oldest)
@@ -2398,9 +2407,21 @@ public final class FolderIconCache {
         inFlightCompletions.removeAll(keepingCapacity: false)
     }
 
+    private func storeCGImage(_ cgImage: CGImage, forKey key: CacheKey) {
+        if cgCache[key] == nil && cache[key] == nil {
+            if keyOrder.count >= maxEntries, let oldest = keyOrder.first {
+                keyOrder.removeFirst()
+                cache.removeValue(forKey: oldest)
+                cgCache.removeValue(forKey: oldest)
+            }
+            keyOrder.append(key)
+        }
+        cgCache[key] = cgImage
+    }
+
     private func storeImage(_ image: NSImage, cgImage: CGImage?, forKey key: CacheKey) {
-        if cache[key] == nil {
-            if cache.count >= maxEntries, let oldest = keyOrder.first {
+        if cache[key] == nil && cgCache[key] == nil {
+            if keyOrder.count >= maxEntries, let oldest = keyOrder.first {
                 keyOrder.removeFirst()
                 cache.removeValue(forKey: oldest)
                 cgCache.removeValue(forKey: oldest)

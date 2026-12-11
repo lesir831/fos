@@ -230,6 +230,7 @@ public final class FloatingBarFooterView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         contextTextLayer.string = dialogContextText
+        contextTextLayer.setNeedsDisplay()
         contextIconLayer.contents = initialCG
         contextIconLayer.isHidden = (initialCG == nil)
         CATransaction.commit()
@@ -277,6 +278,9 @@ public final class FloatingBarFooterView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         toastTextLayer.string = resolvedMessage ?? ""
+        if resolvedMessage != nil {
+            toastTextLayer.setNeedsDisplay()
+        }
         CATransaction.commit()
         if let resolvedMessage {
             setAccessibilityLabel(resolvedMessage)

@@ -936,9 +936,9 @@ public final class FOSKeycapView: NSView {
 
         @MainActor
         private static func makeFont(pointSize: CGFloat) -> NSFont {
-            // Share the system `.semibold` font family instead of loading a separate `SF-Pro-Rounded`
-            // descriptor family (~0.5–0.8 MB CoreText savings).
-            NSFont.monospacedDigitSystemFont(ofSize: pointSize, weight: .semibold)
+            // Consolidate strictly onto the primary system `.semibold` font (zero `SF-Pro-Rounded`
+            // or `monospacedDigitSystemFont` extra CoreText/HVF font tables).
+            NSFont.systemFont(ofSize: pointSize, weight: .semibold)
         }
 
         @MainActor
@@ -1125,6 +1125,7 @@ public final class FOSKeycapView: NSView {
 
             textLayer.string = text
             textLayer.foregroundColor = resolvedTextColor.cgColor
+            textLayer.setNeedsDisplay()
         }
         CATransaction.commit()
     }
@@ -1923,6 +1924,14 @@ public final class FOSFloatingSurfaceView: NSView {
         super.viewDidChangeEffectiveAppearance()
         applyAppearance()
         onEffectiveAppearanceChanged?()
+    }
+
+    /// Suspends/resumes `NSVisualEffectView` backdrop activity when the hosting panel is detached
+    /// during idle compaction so WindowServer releases behind-window blur surfaces.
+    public func setBackdropActive(_ active: Bool) {
+        if let effect = backdropView as? NSVisualEffectView {
+            effect.state = active ? .active : .inactive
+        }
     }
 
     private func applyCornerGeometry() {
