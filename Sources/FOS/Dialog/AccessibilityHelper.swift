@@ -142,8 +142,13 @@ public enum AccessibilityHelper {
         string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
     )!
 
-    /// Default per-element AX IPC timeout (in seconds) so unresponsive apps never stall FOS.
+    /// Default per-element AX IPC timeout (in seconds) so unresponsive apps never stall FOS
+    /// (retained at 0.25s for active `DialogNavigator` workflows).
     public static let defaultMessagingTimeout: Float = 0.25
+
+    /// Shorter AX IPC timeout (in seconds) for passive background dialog detection so a busy
+    /// or initializing target app fails fast instead of blocking the main run loop.
+    public static let passiveDetectionMessagingTimeout: Float = 0.08
 
     /// Returns true if the current process holds macOS Accessibility trust.
     public static var isProcessTrusted: Bool {
@@ -237,6 +242,170 @@ public enum AccessibilityHelper {
         return false
     }
 
+    // MARK: - Batched Multi-Attribute AX Snapshot
+
+    /// Immutable `CFArray` cache holder safe to share across threads (CoreFoundation immutable arrays are thread-safe).
+    private struct ImmutableCFArrayBox: @unchecked Sendable {
+        let array: CFArray
+        init(_ strings: [String]) {
+            self.array = strings as CFArray
+        }
+    }
+
+    private struct ImmutableCFStringBox: @unchecked Sendable {
+        let string: CFString
+        init(_ value: String) {
+            self.string = value as CFString
+        }
+    }
+
+    private static let frameAttributeNames = ImmutableCFArrayBox([
+        AXAttributeName.position,
+        AXAttributeName.size
+    ])
+
+    private static let windowSummaryAttributeNames = ImmutableCFArrayBox([
+        AXAttributeName.role,
+        AXAttributeName.subrole,
+        AXAttributeName.identifier,
+        AXAttributeName.title,
+        AXAttributeName.minimized,
+        AXAttributeName.modal,
+        AXAttributeName.position,
+        AXAttributeName.size,
+        AXAttributeName.sheets
+    ])
+
+    private static let idleFastCheckAttributeNames = ImmutableCFArrayBox([
+        AXAttributeName.identifier,
+        AXAttributeName.sheets
+    ])
+
+    private static let powerboxOwnerNeedle = ImmutableCFStringBox("openAndSavePanelService")
+
+    /// All common window/sheet classification attributes fetched in a single `AXUIElementCopyMultipleAttributeValues` IPC.
+    public struct AXBatchedWindowAttributes {
+        public let role: String?
+        public let subrole: String?
+        public let identifier: String?
+        public let title: String?
+        public let isMinimized: Bool
+        public let isModal: Bool
+        public let axFrame: CGRect?
+        public let sheets: [AXUIElement]
+        public let pid: pid_t?
+        public let axError: AXError
+
+        public init(
+            role: String? = nil,
+            subrole: String? = nil,
+            identifier: String? = nil,
+            title: String? = nil,
+            isMinimized: Bool = false,
+            isModal: Bool = false,
+            axFrame: CGRect? = nil,
+            sheets: [AXUIElement] = [],
+            pid: pid_t? = nil,
+            axError: AXError = .success
+        ) {
+            self.role = role
+            self.subrole = subrole
+            self.identifier = identifier
+            self.title = title
+            self.isMinimized = isMinimized
+            self.isModal = isModal
+            self.axFrame = axFrame
+            self.sheets = sheets
+            self.pid = pid
+            self.axError = axError
+        }
+    }
+
+    /// Lightweight opaque wrapper around the raw `CFArray` returned by `CGWindowListCopyWindowInfo`.
+    /// Eliminates Swift `[[String: Any]]` bridging and associated per-tick malloc churn.
+    public struct RawWindowListSnapshot {
+        public let array: CFArray
+
+        public var count: Int {
+            CFArrayGetCount(array)
+        }
+
+        public var isEmpty: Bool {
+            count == 0
+        }
+
+        public init(array: CFArray) {
+            self.array = array
+        }
+    }
+
+    private static func unwrapMultiAttributeValue(_ raw: AnyObject) -> CFTypeRef? {
+        if CFGetTypeID(raw) == AXValueGetTypeID() {
+            let axValue = unsafeDowncast(raw, to: AXValue.self)
+            if AXValueGetType(axValue) == .axError {
+                return nil
+            }
+        }
+        return raw
+    }
+
+    private static func decodeCGPoint(_ raw: CFTypeRef?) -> CGPoint? {
+        guard let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        let axValue = unsafeDowncast(raw, to: AXValue.self)
+        guard AXValueGetType(axValue) == .cgPoint else { return nil }
+        var point = CGPoint.zero
+        return AXValueGetValue(axValue, .cgPoint, &point) ? point : nil
+    }
+
+    private static func decodeCGSize(_ raw: CFTypeRef?) -> CGSize? {
+        guard let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        let axValue = unsafeDowncast(raw, to: AXValue.self)
+        guard AXValueGetType(axValue) == .cgSize else { return nil }
+        var size = CGSize.zero
+        return AXValueGetValue(axValue, .cgSize, &size) ? size : nil
+    }
+
+    private static func decodeBool(_ raw: CFTypeRef?) -> Bool? {
+        guard let raw else { return nil }
+        if let boolVal = raw as? Bool {
+            return boolVal
+        }
+        if let numVal = raw as? NSNumber {
+            return numVal.boolValue
+        }
+        return nil
+    }
+
+    private static func decodeElements(_ raw: CFTypeRef?, timeout: Float) -> [AXUIElement] {
+        guard let raw, let array = raw as? [AnyObject] else {
+            return []
+        }
+        let targetTypeID = AXUIElementGetTypeID()
+        var results: [AXUIElement] = []
+        results.reserveCapacity(array.count)
+        for item in array {
+            if CFGetTypeID(item) == targetTypeID {
+                let child = unsafeDowncast(item, to: AXUIElement.self)
+                setMessagingTimeout(child, seconds: timeout)
+                results.append(child)
+            }
+        }
+        return results
+    }
+
+    private static func validatedAXFrame(origin: CGPoint?, size: CGSize?) -> CGRect? {
+        guard
+            let origin,
+            let size,
+            size.width.isFinite, size.height.isFinite,
+            origin.x.isFinite, origin.y.isFinite,
+            size.width > 0, size.height > 0
+        else {
+            return nil
+        }
+        return CGRect(origin: origin, size: size)
+    }
+
     // MARK: - Typed Attribute Readers
 
     public static func copyAttribute(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
@@ -249,76 +418,153 @@ public enum AccessibilityHelper {
         return value
     }
 
+    public static func copyAttributeWithError(
+        _ element: AXUIElement,
+        _ attribute: String
+    ) -> (value: CFTypeRef?, error: AXError) {
+        if isUnsafeOffMainThreadSelfAXCall(element) {
+            return (nil, .cannotComplete)
+        }
+        var value: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+        return (err == .success ? value : nil, err)
+    }
+
     public static func stringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {
         copyAttribute(element, attribute) as? String
     }
 
     public static func boolAttribute(_ element: AXUIElement, _ attribute: String) -> Bool? {
-        guard let raw = copyAttribute(element, attribute) else { return nil }
-        if let boolVal = raw as? Bool {
-            return boolVal
-        }
-        if let numVal = raw as? NSNumber {
-            return numVal.boolValue
-        }
-        return nil
+        decodeBool(copyAttribute(element, attribute))
     }
 
-    public static func elementAttribute(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+    public static func elementAttribute(
+        _ element: AXUIElement,
+        _ attribute: String,
+        timeout: Float = defaultMessagingTimeout
+    ) -> AXUIElement? {
         guard let raw = copyAttribute(element, attribute) else { return nil }
         guard CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
         let child = unsafeDowncast(raw, to: AXUIElement.self)
-        setMessagingTimeout(child)
+        setMessagingTimeout(child, seconds: timeout)
         return child
     }
 
-    public static func elementsAttribute(_ element: AXUIElement, _ attribute: String) -> [AXUIElement] {
-        guard let raw = copyAttribute(element, attribute), let array = raw as? [AnyObject] else {
-            return []
+    public static func elementAttributeWithError(
+        _ element: AXUIElement,
+        _ attribute: String,
+        timeout: Float = defaultMessagingTimeout
+    ) -> (element: AXUIElement?, error: AXError) {
+        let (raw, err) = copyAttributeWithError(element, attribute)
+        guard err == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else {
+            return (nil, err)
         }
-        let targetTypeID = AXUIElementGetTypeID()
-        var results: [AXUIElement] = []
-        results.reserveCapacity(array.count)
-        for item in array {
-            if CFGetTypeID(item) == targetTypeID {
-                let child = unsafeDowncast(item, to: AXUIElement.self)
-                setMessagingTimeout(child)
-                results.append(child)
-            }
-        }
-        return results
+        let child = unsafeDowncast(raw, to: AXUIElement.self)
+        setMessagingTimeout(child, seconds: timeout)
+        return (child, .success)
+    }
+
+    public static func elementsAttribute(
+        _ element: AXUIElement,
+        _ attribute: String,
+        timeout: Float = defaultMessagingTimeout
+    ) -> [AXUIElement] {
+        decodeElements(copyAttribute(element, attribute), timeout: timeout)
     }
 
     public static func pointAttribute(_ element: AXUIElement, _ attribute: String) -> CGPoint? {
-        guard let raw = copyAttribute(element, attribute) else { return nil }
-        guard CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
-        let axValue = unsafeDowncast(raw, to: AXValue.self)
-        guard AXValueGetType(axValue) == .cgPoint else { return nil }
-        var point = CGPoint.zero
-        return AXValueGetValue(axValue, .cgPoint, &point) ? point : nil
+        decodeCGPoint(copyAttribute(element, attribute))
     }
 
     public static func sizeAttribute(_ element: AXUIElement, _ attribute: String) -> CGSize? {
-        guard let raw = copyAttribute(element, attribute) else { return nil }
-        guard CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
-        let axValue = unsafeDowncast(raw, to: AXValue.self)
-        guard AXValueGetType(axValue) == .cgSize else { return nil }
-        var size = CGSize.zero
-        return AXValueGetValue(axValue, .cgSize, &size) ? size : nil
+        decodeCGSize(copyAttribute(element, attribute))
     }
 
-    /// Reads the element's Quartz top-left bounding box (`AXPosition` + `AXSize`).
+    /// Reads the element's Quartz top-left bounding box (`AXPosition` + `AXSize`) in a single batched AX IPC.
     public static func axFrame(of element: AXUIElement) -> CGRect? {
-        guard
-            let origin = pointAttribute(element, AXAttributeName.position),
-            let size = sizeAttribute(element, AXAttributeName.size),
-            size.width.isFinite, size.height.isFinite,
-            origin.x.isFinite, origin.y.isFinite,
-            size.width > 0, size.height > 0
-        else {
-            return nil
+        axFrameWithError(of: element).frame
+    }
+
+    /// Reads `AXPosition` and `AXSize` in a single `AXUIElementCopyMultipleAttributeValues` IPC,
+    /// returning both the validated Quartz frame and the underlying `AXError`.
+    public static func axFrameWithError(of element: AXUIElement) -> (frame: CGRect?, error: AXError) {
+        if isUnsafeOffMainThreadSelfAXCall(element) {
+            return (nil, .cannotComplete)
         }
-        return CGRect(origin: origin, size: size)
+        var rawValues: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(element, frameAttributeNames.array, [], &rawValues)
+        if err == .success, let values = rawValues as? [AnyObject], values.count == 2 {
+            let origin = decodeCGPoint(unwrapMultiAttributeValue(values[0]))
+            let size = decodeCGSize(unwrapMultiAttributeValue(values[1]))
+            return (validatedAXFrame(origin: origin, size: size), .success)
+        }
+        if err == .apiDisabled || err == .invalidUIElement || err == .cannotComplete {
+            return (nil, err)
+        }
+        // Fallback to sequential reads only if target element rejects multi-attribute queries.
+        let origin = pointAttribute(element, AXAttributeName.position)
+        let size = sizeAttribute(element, AXAttributeName.size)
+        return (validatedAXFrame(origin: origin, size: size), err)
+    }
+
+    /// Reads all core window/sheet classification attributes in ONE `AXUIElementCopyMultipleAttributeValues` IPC.
+    public static func copyWindowAttributes(
+        _ element: AXUIElement,
+        timeout: Float = passiveDetectionMessagingTimeout
+    ) -> AXBatchedWindowAttributes {
+        if isUnsafeOffMainThreadSelfAXCall(element) {
+            return AXBatchedWindowAttributes(pid: pid(of: element), axError: .cannotComplete)
+        }
+        setMessagingTimeout(element, seconds: timeout)
+        let elementPID = pid(of: element)
+
+        var rawValues: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(element, windowSummaryAttributeNames.array, [], &rawValues)
+        guard err == .success, let values = rawValues as? [AnyObject], values.count == 9 else {
+            return AXBatchedWindowAttributes(pid: elementPID, axError: err == .success ? .failure : err)
+        }
+
+        let role = unwrapMultiAttributeValue(values[0]) as? String
+        let subrole = unwrapMultiAttributeValue(values[1]) as? String
+        let identifier = unwrapMultiAttributeValue(values[2]) as? String
+        let title = unwrapMultiAttributeValue(values[3]) as? String
+        let isMinimized = decodeBool(unwrapMultiAttributeValue(values[4])) ?? false
+        let isModal = decodeBool(unwrapMultiAttributeValue(values[5])) ?? false
+        let origin = decodeCGPoint(unwrapMultiAttributeValue(values[6]))
+        let size = decodeCGSize(unwrapMultiAttributeValue(values[7]))
+        let sheets = decodeElements(unwrapMultiAttributeValue(values[8]), timeout: timeout)
+
+        return AXBatchedWindowAttributes(
+            role: role,
+            subrole: subrole,
+            identifier: identifier,
+            title: title,
+            isMinimized: isMinimized,
+            isModal: isModal,
+            axFrame: validatedAXFrame(origin: origin, size: size),
+            sheets: sheets,
+            pid: elementPID,
+            axError: .success
+        )
+    }
+
+    /// Ultra-lightweight single-IPC check of `[AXIdentifier, AXSheets]` used on idle safety-net ticks.
+    public static func copyIdentifierAndSheets(
+        _ element: AXUIElement,
+        timeout: Float = passiveDetectionMessagingTimeout
+    ) -> (identifier: String?, sheets: [AXUIElement], error: AXError) {
+        if isUnsafeOffMainThreadSelfAXCall(element) {
+            return (nil, [], .cannotComplete)
+        }
+        setMessagingTimeout(element, seconds: timeout)
+        var rawValues: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(element, idleFastCheckAttributeNames.array, [], &rawValues)
+        guard err == .success, let values = rawValues as? [AnyObject], values.count == 2 else {
+            return (nil, [], err == .success ? .failure : err)
+        }
+        let identifier = unwrapMultiAttributeValue(values[0]) as? String
+        let sheets = decodeElements(unwrapMultiAttributeValue(values[1]), timeout: timeout)
+        return (identifier, sheets, .success)
     }
 
     // MARK: - Actions & Mutations
@@ -366,6 +612,305 @@ public enum AccessibilityHelper {
     }
 
     // MARK: - CGWindowList Correlation & Visibility Verification
+
+    /// Captures a raw `CFArray` front-to-back snapshot of on-screen windows on the active Space
+    /// without Swift `[[String: Any]]` bridging (3x faster and zero dictionary malloc churn).
+    public static func onScreenWindowListRaw() -> RawWindowListSnapshot? {
+        guard let raw = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) else {
+            return nil
+        }
+        return RawWindowListSnapshot(array: raw)
+    }
+
+    @inline(__always)
+    private static func cfDictInt32(_ dict: CFDictionary, key: UnsafeRawPointer) -> Int32? {
+        guard let ptr = CFDictionaryGetValue(dict, key) else { return nil }
+        let cfNum = Unmanaged<CFNumber>.fromOpaque(ptr).takeUnretainedValue()
+        var value: Int32 = 0
+        return CFNumberGetValue(cfNum, .sInt32Type, &value) ? value : nil
+    }
+
+    @inline(__always)
+    private static func cfDictUInt32(_ dict: CFDictionary, key: UnsafeRawPointer) -> UInt32? {
+        guard let ptr = CFDictionaryGetValue(dict, key) else { return nil }
+        let cfNum = Unmanaged<CFNumber>.fromOpaque(ptr).takeUnretainedValue()
+        var value: Int64 = 0
+        guard CFNumberGetValue(cfNum, .sInt64Type, &value), value >= 0 else { return nil }
+        return UInt32(truncatingIfNeeded: value)
+    }
+
+    @inline(__always)
+    private static func cfDictInt(_ dict: CFDictionary, key: UnsafeRawPointer) -> Int? {
+        guard let ptr = CFDictionaryGetValue(dict, key) else { return nil }
+        let cfNum = Unmanaged<CFNumber>.fromOpaque(ptr).takeUnretainedValue()
+        var value: Int64 = 0
+        return CFNumberGetValue(cfNum, .sInt64Type, &value) ? Int(value) : nil
+    }
+
+    @inline(__always)
+    private static func cfDictDouble(_ dict: CFDictionary, key: UnsafeRawPointer) -> Double? {
+        guard let ptr = CFDictionaryGetValue(dict, key) else { return nil }
+        let cfNum = Unmanaged<CFNumber>.fromOpaque(ptr).takeUnretainedValue()
+        var value: Double = 0
+        return CFNumberGetValue(cfNum, .doubleType, &value) ? value : nil
+    }
+
+    @inline(__always)
+    private static func cfDictBounds(_ dict: CFDictionary, key: UnsafeRawPointer) -> CGRect? {
+        guard let ptr = CFDictionaryGetValue(dict, key) else { return nil }
+        let boundsDict = Unmanaged<CFDictionary>.fromOpaque(ptr).takeUnretainedValue()
+        return CGRect(dictionaryRepresentation: boundsDict)
+    }
+
+    @inline(__always)
+    private static func cfDictOwnerIsPowerbox(_ dict: CFDictionary, key: UnsafeRawPointer) -> Bool {
+        guard let ptr = CFDictionaryGetValue(dict, key) else { return false }
+        let ownerCFStr = Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue()
+        return CFStringFind(
+            ownerCFStr,
+            powerboxOwnerNeedle.string,
+            .compareCaseInsensitive
+        ).location != kCFNotFound
+    }
+
+    /// Zero-bridging `CGWindowID` matcher over a raw `RawWindowListSnapshot`.
+    public static func matchWindowNumber(
+        in snapshot: RawWindowListSnapshot,
+        ownerPID: pid_t,
+        axFrame: CGRect,
+        tolerance: CGFloat = 6.0
+    ) -> CGWindowID? {
+        let count = snapshot.count
+        guard count > 0 else { return nil }
+
+        let pidKey = Unmanaged.passUnretained(kCGWindowOwnerPID).toOpaque()
+        let boundsKey = Unmanaged.passUnretained(kCGWindowBounds).toOpaque()
+        let numberKey = Unmanaged.passUnretained(kCGWindowNumber).toOpaque()
+
+        var bestWindowID: CGWindowID?
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+
+        for i in 0..<count {
+            guard let entryPtr = CFArrayGetValueAtIndex(snapshot.array, i) else { continue }
+            let entry = Unmanaged<CFDictionary>.fromOpaque(entryPtr).takeUnretainedValue()
+            guard let entryPID = cfDictInt32(entry, key: pidKey), entryPID == ownerPID else {
+                continue
+            }
+            guard
+                let cgBounds = cfDictBounds(entry, key: boundsKey),
+                let winNumber = cfDictUInt32(entry, key: numberKey)
+            else {
+                continue
+            }
+
+            let dx = abs(cgBounds.origin.x - axFrame.origin.x)
+            let dy = abs(cgBounds.origin.y - axFrame.origin.y)
+            let dw = abs(cgBounds.size.width - axFrame.size.width)
+            let dh = abs(cgBounds.size.height - axFrame.size.height)
+
+            guard max(max(dx, dy), max(dw, dh)) <= tolerance else {
+                continue
+            }
+
+            let totalDistance = dx + dy + dw + dh
+            if totalDistance < bestDistance {
+                bestDistance = totalDistance
+                bestWindowID = CGWindowID(winNumber)
+            }
+        }
+
+        return bestWindowID
+    }
+
+    /// Zero-AX-IPC check for whether a Powerbox (`openAndSavePanelService`) remote surface
+    /// overlaps `axFrame` in an already-captured `RawWindowListSnapshot`.
+    public static func hasOverlappingPowerboxWindow(
+        in snapshot: RawWindowListSnapshot,
+        axFrame: CGRect
+    ) -> Bool {
+        let count = snapshot.count
+        guard count > 0, axFrame.width > 0, axFrame.height > 0 else { return false }
+
+        let ownerNameKey = Unmanaged.passUnretained(kCGWindowOwnerName).toOpaque()
+        let boundsKey = Unmanaged.passUnretained(kCGWindowBounds).toOpaque()
+        let axArea = axFrame.width * axFrame.height
+
+        for i in 0..<count {
+            guard let entryPtr = CFArrayGetValueAtIndex(snapshot.array, i) else { continue }
+            let entry = Unmanaged<CFDictionary>.fromOpaque(entryPtr).takeUnretainedValue()
+            guard cfDictOwnerIsPowerbox(entry, key: ownerNameKey) else { continue }
+            guard let cgBounds = cfDictBounds(entry, key: boundsKey),
+                  cgBounds.width > 0, cgBounds.height > 0 else {
+                continue
+            }
+            let intersection = axFrame.intersection(cgBounds)
+            guard !intersection.isNull else { continue }
+            let minArea = min(axArea, cgBounds.width * cgBounds.height)
+            if minArea > 0 && (intersection.width * intersection.height) / minArea >= 0.35 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Zero-bridging on-screen & occlusion verification over a raw `RawWindowListSnapshot`.
+    /// Only invokes `isInactiveNonRegularPID` lazily for opaque front entries that actually intersect
+    /// the dialog below `modalPanelWindow`, avoiding per-PID `NSRunningApplication` allocation loops.
+    public static func isWindowVisibleOnScreen(
+        in snapshot: RawWindowListSnapshot,
+        windowNumber: CGWindowID?,
+        ownerPID: pid_t,
+        hostAppPID: pid_t?,
+        axFrame: CGRect,
+        ownPID: pid_t,
+        ignoredPIDs: Set<pid_t> = [],
+        isInactiveNonRegularPID: (pid_t) -> Bool = { _ in false },
+        occlusionCoverageThreshold: CGFloat = 0.90
+    ) -> Bool {
+        let count = snapshot.count
+        guard count > 0 else {
+            return true
+        }
+
+        let pidKey = Unmanaged.passUnretained(kCGWindowOwnerPID).toOpaque()
+        let boundsKey = Unmanaged.passUnretained(kCGWindowBounds).toOpaque()
+        let numberKey = Unmanaged.passUnretained(kCGWindowNumber).toOpaque()
+        let layerKey = Unmanaged.passUnretained(kCGWindowLayer).toOpaque()
+        let alphaKey = Unmanaged.passUnretained(kCGWindowAlpha).toOpaque()
+        let ownerNameKey = Unmanaged.passUnretained(kCGWindowOwnerName).toOpaque()
+
+        // 1. Locate the dialog window in the on-screen (active Space) list.
+        var matchedIndex: Int?
+        var matchedWindowNumber: CGWindowID?
+        var matchedBounds: CGRect = axFrame
+        var matchedLayer: Int = 0
+
+        if let windowNumber {
+            for index in 0..<count {
+                guard let entryPtr = CFArrayGetValueAtIndex(snapshot.array, index) else { continue }
+                let entry = Unmanaged<CFDictionary>.fromOpaque(entryPtr).takeUnretainedValue()
+                guard let winNum = cfDictUInt32(entry, key: numberKey),
+                      CGWindowID(winNum) == windowNumber else {
+                    continue
+                }
+                matchedIndex = index
+                matchedWindowNumber = windowNumber
+                if let cgBounds = cfDictBounds(entry, key: boundsKey),
+                   cgBounds.width > 0, cgBounds.height > 0 {
+                    matchedBounds = cgBounds
+                }
+                matchedLayer = cfDictInt(entry, key: layerKey) ?? 0
+                break
+            }
+        } else {
+            let axArea = axFrame.width * axFrame.height
+            for index in 0..<count {
+                guard let entryPtr = CFArrayGetValueAtIndex(snapshot.array, index) else { continue }
+                let entry = Unmanaged<CFDictionary>.fromOpaque(entryPtr).takeUnretainedValue()
+                let entryPID = cfDictInt32(entry, key: pidKey) ?? 0
+                let pidMatches = (entryPID == ownerPID)
+                    || (hostAppPID != nil && entryPID == hostAppPID)
+                    || cfDictOwnerIsPowerbox(entry, key: ownerNameKey)
+                guard pidMatches else { continue }
+
+                guard let cgBounds = cfDictBounds(entry, key: boundsKey),
+                      cgBounds.width > 0, cgBounds.height > 0 else {
+                    continue
+                }
+
+                let dx = abs(cgBounds.origin.x - axFrame.origin.x)
+                let dy = abs(cgBounds.origin.y - axFrame.origin.y)
+                let dw = abs(cgBounds.size.width - axFrame.size.width)
+                let dh = abs(cgBounds.size.height - axFrame.size.height)
+                let closeBounds = max(max(dx, dy), max(dw, dh)) <= 24.0
+
+                let overlapRatio: CGFloat = {
+                    let intersection = axFrame.intersection(cgBounds)
+                    guard !intersection.isNull else { return 0 }
+                    let minArea = min(axArea, cgBounds.width * cgBounds.height)
+                    guard minArea > 0 else { return 0 }
+                    return (intersection.width * intersection.height) / minArea
+                }()
+
+                guard closeBounds || overlapRatio >= 0.5 else { continue }
+
+                matchedIndex = index
+                if let winNum = cfDictUInt32(entry, key: numberKey) {
+                    matchedWindowNumber = CGWindowID(winNum)
+                }
+                matchedBounds = cgBounds
+                matchedLayer = cfDictInt(entry, key: layerKey) ?? 0
+                break
+            }
+        }
+
+        // Not present in `.optionOnScreenOnly` -> off-screen, hidden, minimized, or on another Space.
+        guard let targetIndex = matchedIndex else {
+            return false
+        }
+
+        let dialogArea = matchedBounds.width * matchedBounds.height
+        guard dialogArea > 0 else {
+            return false
+        }
+
+        // 2. Check whether any opaque normal/modal window IN FRONT of the dialog completely occludes it.
+        let modalLayer = Int(CGWindowLevelForKey(.modalPanelWindow))
+        let maxOccludingLayer = max(matchedLayer, modalLayer)
+
+        for index in 0..<targetIndex {
+            guard let entryPtr = CFArrayGetValueAtIndex(snapshot.array, index) else { continue }
+            let frontEntry = Unmanaged<CFDictionary>.fromOpaque(entryPtr).takeUnretainedValue()
+
+            if let targetWin = matchedWindowNumber,
+               let frontWin = cfDictUInt32(frontEntry, key: numberKey),
+               CGWindowID(frontWin) == targetWin {
+                continue
+            }
+
+            let frontPID = cfDictInt32(frontEntry, key: pidKey) ?? 0
+            if frontPID == ownPID || ignoredPIDs.contains(frontPID) {
+                continue
+            }
+
+            let frontLayer = cfDictInt(frontEntry, key: layerKey) ?? 0
+            guard frontLayer >= 0 && frontLayer <= maxOccludingLayer else {
+                continue
+            }
+
+            let frontAlpha = cfDictDouble(frontEntry, key: alphaKey) ?? 1.0
+            if frontAlpha <= 0.05 {
+                continue
+            }
+
+            guard let frontBounds = cfDictBounds(frontEntry, key: boundsKey),
+                  frontBounds.width > 0, frontBounds.height > 0 else {
+                continue
+            }
+
+            let intersection = matchedBounds.intersection(frontBounds)
+            guard !intersection.isNull else { continue }
+            let coveredFraction = (intersection.width * intersection.height) / dialogArea
+            guard coveredFraction >= occlusionCoverageThreshold else {
+                continue
+            }
+
+            // Defer owner-name & activation-policy checks until an entry actually covers >= threshold.
+            if cfDictOwnerIsPowerbox(frontEntry, key: ownerNameKey) {
+                continue
+            }
+            if frontLayer < modalLayer && frontPID > 0 && isInactiveNonRegularPID(frontPID) {
+                continue
+            }
+
+            return false
+        }
+
+        return true
+    }
 
     /// Captures a front-to-back snapshot of currently on-screen windows on the active Space.
     public static func onScreenWindowList() -> [[String: Any]] {

@@ -25,69 +25,124 @@ public protocol AXInspectableNode {
     func isSameNode(as other: Self) -> Bool
 }
 
-/// Live `AXUIElement`-backed implementation of `AXInspectableNode` that queries attributes lazily.
+/// Live `AXUIElement`-backed implementation of `AXInspectableNode` that queries attributes lazily
+/// or serves them in O(1) from a single batched `AXUIElementCopyMultipleAttributeValues` snapshot.
 public struct LiveAXNode: AXInspectableNode {
     public let element: AXUIElement
+    public let messagingTimeout: Float
+    private let prefetched: AccessibilityHelper.AXBatchedWindowAttributes?
 
     public init(_ element: AXUIElement) {
-        AccessibilityHelper.setMessagingTimeout(element)
+        self.messagingTimeout = AccessibilityHelper.defaultMessagingTimeout
+        self.prefetched = nil
+        AccessibilityHelper.setMessagingTimeout(element, seconds: self.messagingTimeout)
         self.element = element
     }
 
+    public init(
+        _ element: AXUIElement,
+        timeout: Float,
+        prefetched: AccessibilityHelper.AXBatchedWindowAttributes? = nil
+    ) {
+        self.messagingTimeout = timeout
+        self.prefetched = prefetched
+        if prefetched == nil {
+            AccessibilityHelper.setMessagingTimeout(element, seconds: timeout)
+        }
+        self.element = element
+    }
+
+    /// Creates a `LiveAXNode` pre-populated with all core window/sheet attributes via ONE
+    /// `AXUIElementCopyMultipleAttributeValues` IPC, eliminating per-property round-trips.
+    public static func withBatchedWindowAttributes(
+        _ element: AXUIElement,
+        timeout: Float = AccessibilityHelper.passiveDetectionMessagingTimeout
+    ) -> (node: LiveAXNode, error: AXError) {
+        let attrs = AccessibilityHelper.copyWindowAttributes(element, timeout: timeout)
+        let node = LiveAXNode(element, timeout: timeout, prefetched: attrs.axError == .success ? attrs : nil)
+        return (node, attrs.axError)
+    }
+
     public var role: String? {
-        AccessibilityHelper.stringAttribute(element, AXAttributeName.role)
+        if let prefetched { return prefetched.role }
+        return AccessibilityHelper.stringAttribute(element, AXAttributeName.role)
     }
 
     public var subrole: String? {
-        AccessibilityHelper.stringAttribute(element, AXAttributeName.subrole)
+        if let prefetched { return prefetched.subrole }
+        return AccessibilityHelper.stringAttribute(element, AXAttributeName.subrole)
     }
 
     public var identifier: String? {
-        AccessibilityHelper.stringAttribute(element, AXAttributeName.identifier)
+        if let prefetched { return prefetched.identifier }
+        return AccessibilityHelper.stringAttribute(element, AXAttributeName.identifier)
     }
 
     public var title: String? {
-        AccessibilityHelper.stringAttribute(element, AXAttributeName.title)
+        if let prefetched { return prefetched.title }
+        return AccessibilityHelper.stringAttribute(element, AXAttributeName.title)
     }
 
     public var isMinimized: Bool {
-        AccessibilityHelper.boolAttribute(element, AXAttributeName.minimized) ?? false
+        if let prefetched { return prefetched.isMinimized }
+        return AccessibilityHelper.boolAttribute(element, AXAttributeName.minimized) ?? false
     }
 
     public var isModal: Bool {
-        AccessibilityHelper.boolAttribute(element, AXAttributeName.modal) ?? false
+        if let prefetched { return prefetched.isModal }
+        return AccessibilityHelper.boolAttribute(element, AXAttributeName.modal) ?? false
     }
 
     public var axFrame: CGRect? {
-        AccessibilityHelper.axFrame(of: element)
+        if let prefetched { return prefetched.axFrame }
+        return AccessibilityHelper.axFrame(of: element)
     }
 
     public var pid: pid_t? {
-        AccessibilityHelper.pid(of: element)
+        if let prefetched { return prefetched.pid }
+        return AccessibilityHelper.pid(of: element)
     }
 
     public func parent() -> LiveAXNode? {
-        AccessibilityHelper.elementAttribute(element, AXAttributeName.parent).map(LiveAXNode.init)
+        AccessibilityHelper
+            .elementAttribute(element, AXAttributeName.parent, timeout: messagingTimeout)
+            .map { LiveAXNode($0, timeout: messagingTimeout) }
     }
 
     public func focusedWindow() -> LiveAXNode? {
-        AccessibilityHelper.elementAttribute(element, AXAttributeName.focusedWindow).map(LiveAXNode.init)
+        AccessibilityHelper
+            .elementAttribute(element, AXAttributeName.focusedWindow, timeout: messagingTimeout)
+            .map { LiveAXNode.withBatchedWindowAttributes($0, timeout: messagingTimeout).node }
     }
 
     public func mainWindow() -> LiveAXNode? {
-        AccessibilityHelper.elementAttribute(element, AXAttributeName.mainWindow).map(LiveAXNode.init)
+        AccessibilityHelper
+            .elementAttribute(element, AXAttributeName.mainWindow, timeout: messagingTimeout)
+            .map { LiveAXNode.withBatchedWindowAttributes($0, timeout: messagingTimeout).node }
     }
 
     public func windows() -> [LiveAXNode] {
-        AccessibilityHelper.elementsAttribute(element, AXAttributeName.windows).map(LiveAXNode.init)
+        AccessibilityHelper
+            .elementsAttribute(element, AXAttributeName.windows, timeout: messagingTimeout)
+            .map { LiveAXNode.withBatchedWindowAttributes($0, timeout: messagingTimeout).node }
     }
 
     public func sheets() -> [LiveAXNode] {
-        AccessibilityHelper.elementsAttribute(element, AXAttributeName.sheets).map(LiveAXNode.init)
+        if let prefetched {
+            guard !prefetched.sheets.isEmpty else { return [] }
+            return prefetched.sheets.map {
+                LiveAXNode.withBatchedWindowAttributes($0, timeout: messagingTimeout).node
+            }
+        }
+        return AccessibilityHelper
+            .elementsAttribute(element, AXAttributeName.sheets, timeout: messagingTimeout)
+            .map { LiveAXNode.withBatchedWindowAttributes($0, timeout: messagingTimeout).node }
     }
 
     public func children() -> [LiveAXNode] {
-        AccessibilityHelper.elementsAttribute(element, AXAttributeName.children).map(LiveAXNode.init)
+        AccessibilityHelper
+            .elementsAttribute(element, AXAttributeName.children, timeout: messagingTimeout)
+            .map { LiveAXNode($0, timeout: messagingTimeout) }
     }
 
     public func isSameNode(as other: LiveAXNode) -> Bool {
@@ -312,36 +367,21 @@ public struct DialogDetector: Sendable {
         appName: String?,
         primaryScreenHeight: CGFloat? = nil,
         windowNumberResolver: ((pid_t, CGRect) -> CGWindowID?)? = nil,
+        powerboxResolver: ((pid_t, CGRect) -> Bool)? = nil,
         allowBackgroundWindowFallback: Bool = false,
-        prefetchedFocusedWindow: Node?? = nil
+        prefetchedFocusedWindow: Node?? = nil,
+        probePowerbox: Bool = true,
+        scanChildrenForSheets: Bool = true
     ) -> DetectedDialog<Node>? {
         func buildDetected(_ match: DialogWindowMatch<Node>) -> DetectedDialog<Node> {
-            let ownerPID = match.ownerPID ?? appPID
-            let isPowerbox = match.isPowerboxPanel
-                || (ownerPID != appPID)
-                || (appBundleID?.caseInsensitiveCompare(Self.powerboxBundleIdentifier) == .orderedSame)
-            let hostAppPID: pid_t? = isPowerbox ? appPID : nil
-            let resolvedWindowNumber = windowNumberResolver?(ownerPID, match.axFrame)
-                ?? (ownerPID != appPID ? windowNumberResolver?(appPID, match.axFrame) : nil)
-
-            let info = OpenSaveDialogInfo.fromAXFrame(
-                pid: ownerPID,
-                hostAppPID: hostAppPID,
+            buildDetectedDialog(
+                match,
+                appPID: appPID,
                 appBundleID: appBundleID,
                 appName: appName,
-                dialogKind: match.dialogKind,
-                axFrame: match.axFrame,
                 primaryScreenHeight: primaryScreenHeight,
-                windowNumber: resolvedWindowNumber,
-                title: match.title,
-                isSheet: match.isSheet,
-                isPowerboxPanel: isPowerbox
-            )
-            return DetectedDialog(
-                info: info,
-                node: match.node,
-                matchedByIdentifier: match.matchedByIdentifier,
-                visitedNodeCount: match.visitedNodeCount
+                windowNumberResolver: windowNumberResolver,
+                powerboxResolver: powerboxResolver
             )
         }
 
@@ -353,7 +393,12 @@ public struct DialogDetector: Sendable {
                     // any remaining windows behind it are buried.
                     return nil
                 }
-                if let match = classifyWindow(window, appBundleID: appBundleID) {
+                if let match = classifyWindow(
+                    window,
+                    appBundleID: appBundleID,
+                    probePowerbox: probePowerbox,
+                    scanChildrenForSheets: scanChildrenForSheets
+                ) {
                     return buildDetected(match)
                 }
                 // Stop at the first substantive top-level window — never reach behind it.
@@ -379,7 +424,12 @@ public struct DialogDetector: Sendable {
                    let parent = focused.parent(),
                    !checked.contains(where: { $0.isSameNode(as: parent) }) {
                     checked.append(parent)
-                    if let match = classifyWindow(parent, appBundleID: appBundleID) {
+                    if let match = classifyWindow(
+                        parent,
+                        appBundleID: appBundleID,
+                        probePowerbox: probePowerbox,
+                        scanChildrenForSheets: scanChildrenForSheets
+                    ) {
                         return buildDetected(match)
                     }
                 }
@@ -387,7 +437,12 @@ public struct DialogDetector: Sendable {
                 if let main = appNode.mainWindow(),
                    !checked.contains(where: { $0.isSameNode(as: main) }) {
                     checked.append(main)
-                    if let match = classifyWindow(main, appBundleID: appBundleID) {
+                    if let match = classifyWindow(
+                        main,
+                        appBundleID: appBundleID,
+                        probePowerbox: probePowerbox,
+                        scanChildrenForSheets: scanChildrenForSheets
+                    ) {
                         return buildDetected(match)
                     }
                 }
@@ -397,7 +452,12 @@ public struct DialogDetector: Sendable {
 
             // Focused window is a real application window (Open/Save dialog, document window,
             // browser window, or FOSPreferencesWindow). Never scan buried windows behind it.
-            if let match = classifyWindow(focused, appBundleID: appBundleID) {
+            if let match = classifyWindow(
+                focused,
+                appBundleID: appBundleID,
+                probePowerbox: probePowerbox,
+                scanChildrenForSheets: scanChildrenForSheets
+            ) {
                 return buildDetected(match)
             }
             return nil
@@ -409,7 +469,12 @@ public struct DialogDetector: Sendable {
         let main = appNode.mainWindow()
         if let main {
             checked.append(main)
-            if let match = classifyWindow(main, appBundleID: appBundleID) {
+            if let match = classifyWindow(
+                main,
+                appBundleID: appBundleID,
+                probePowerbox: probePowerbox,
+                scanChildrenForSheets: scanChildrenForSheets
+            ) {
                 return buildDetected(match)
             }
             // If `main` is a real non-dialog window and we are NOT in floating-bar focus fallback
@@ -420,6 +485,154 @@ public struct DialogDetector: Sendable {
         }
 
         return inspectTopmostSubstantiveWindow(excluding: checked)
+    }
+
+    /// Directly classifies an `AXWindow` or `AXSheet` element delivered by `AXWindowCreated` or
+    /// `AXSheetCreated` (without waiting for `kAXFocusedWindow` to catch up).
+    public func classifyDirectCandidate<Node: AXInspectableNode>(
+        _ candidate: Node,
+        appPID: pid_t,
+        appBundleID: String?,
+        appName: String?,
+        primaryScreenHeight: CGFloat? = nil,
+        windowNumberResolver: ((pid_t, CGRect) -> CGWindowID?)? = nil,
+        powerboxResolver: ((pid_t, CGRect) -> Bool)? = nil,
+        probePowerbox: Bool = false,
+        scanChildrenForSheets: Bool = false
+    ) -> DetectedDialog<Node>? {
+        guard let match = classifyWindow(
+            candidate,
+            appBundleID: appBundleID,
+            probePowerbox: probePowerbox,
+            scanChildrenForSheets: scanChildrenForSheets
+        ) else {
+            return nil
+        }
+        return buildDetectedDialog(
+            match,
+            appPID: appPID,
+            appBundleID: appBundleID,
+            appName: appName,
+            primaryScreenHeight: primaryScreenHeight,
+            windowNumberResolver: windowNumberResolver,
+            powerboxResolver: powerboxResolver
+        )
+    }
+
+    private func buildDetectedDialog<Node: AXInspectableNode>(
+        _ match: DialogWindowMatch<Node>,
+        appPID: pid_t,
+        appBundleID: String?,
+        appName: String?,
+        primaryScreenHeight: CGFloat?,
+        windowNumberResolver: ((pid_t, CGRect) -> CGWindowID?)?,
+        powerboxResolver: ((pid_t, CGRect) -> Bool)?
+    ) -> DetectedDialog<Node> {
+        let ownerPID = match.ownerPID ?? appPID
+        let resolvedWindowNumber = windowNumberResolver?(ownerPID, match.axFrame)
+            ?? (ownerPID != appPID ? windowNumberResolver?(appPID, match.axFrame) : nil)
+        let isPowerbox = match.isPowerboxPanel
+            || (ownerPID != appPID)
+            || (appBundleID?.caseInsensitiveCompare(Self.powerboxBundleIdentifier) == .orderedSame)
+            || (powerboxResolver?(ownerPID, match.axFrame) ?? false)
+        let hostAppPID: pid_t? = isPowerbox ? appPID : nil
+
+        let info = OpenSaveDialogInfo.fromAXFrame(
+            pid: ownerPID,
+            hostAppPID: hostAppPID,
+            appBundleID: appBundleID,
+            appName: appName,
+            dialogKind: match.dialogKind,
+            axFrame: match.axFrame,
+            primaryScreenHeight: primaryScreenHeight,
+            windowNumber: resolvedWindowNumber,
+            title: match.title,
+            isSheet: match.isSheet,
+            isPowerboxPanel: isPowerbox
+        )
+        return DetectedDialog(
+            info: info,
+            node: match.node,
+            matchedByIdentifier: match.matchedByIdentifier,
+            visitedNodeCount: match.visitedNodeCount
+        )
+    }
+
+    /// Returns `true` if `candidate` (or an attached sheet) looks like a newly created or animating
+    /// dialog whose geometry is not yet ready (`axFrame == nil` or `< minimumDialogSize`), indicating
+    /// `DialogMonitor` should run a short exponential retry burst rather than waiting for the idle poll.
+    public func isTransientDialogCandidate<Node: AXInspectableNode>(_ candidate: Node) -> Bool {
+        if candidate.isMinimized {
+            return false
+        }
+        let id = candidate.identifier
+        if let id, Self.ignoredWindowIdentifiers.contains(id) {
+            return false
+        }
+        let role = candidate.role
+        let subrole = candidate.subrole
+        let isPanelOrDialogSurface = exactPanelKind(forIdentifier: id) != nil
+            || role == "AXSheet"
+            || subrole == "AXSheet"
+            || subrole == "AXDialog"
+            || subrole == "AXSystemDialog"
+            || candidate.isModal
+
+        if isPanelOrDialogSurface {
+            guard let frame = candidate.axFrame else {
+                return true
+            }
+            if frame.width < Self.minimumDialogSize.width || frame.height < Self.minimumDialogSize.height {
+                return true
+            }
+            return false
+        }
+
+        // A normal document window may have an attached sheet that is mid-animation (< 180x120).
+        if role == "AXWindow" {
+            for sheet in candidate.sheets() {
+                if isTransientDialogCandidate(sheet) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Returns `true` ONLY when `candidate` is a definitively settled non-dialog window safe to record
+    /// in `idleNegativeCache`. Never returns `true` for explicit panel IDs, sheets, dialogs, modal windows,
+    /// pass-through overlays, nil/small frames, windows with attached sheets, or AX errors.
+    public func isSafeForIdleNegativeCache<Node: AXInspectableNode>(
+        _ candidate: Node,
+        axError: AXError = .success
+    ) -> Bool {
+        guard axError == .success else { return false }
+        guard candidate.role == "AXWindow" else { return false }
+        if let id = candidate.identifier {
+            if exactPanelKind(forIdentifier: id) != nil { return false }
+            if Self.passThroughFocusedWindowIdentifiers.contains(id) { return false }
+        }
+        if let subrole = candidate.subrole {
+            if subrole == "AXSheet"
+                || subrole == "AXDialog"
+                || subrole == "AXSystemDialog"
+                || subrole == "AXPopover"
+                || subrole == "AXHelpTag" {
+                return false
+            }
+        }
+        if candidate.isModal {
+            return false
+        }
+        guard let frame = candidate.axFrame,
+              frame.width >= Self.minimumDialogSize.width,
+              frame.height >= Self.minimumDialogSize.height else {
+            return false
+        }
+        guard candidate.sheets().isEmpty else {
+            return false
+        }
+        return true
     }
 
     private func isPassThroughFocusedWindow<Node: AXInspectableNode>(_ window: Node) -> Bool {
@@ -459,16 +672,27 @@ public struct DialogDetector: Sendable {
     /// Classifies a single `AXWindow` or `AXSheet` (and any sheets attached to it) as an Open/Save dialog.
     public func classifyWindow<Node: AXInspectableNode>(
         _ window: Node,
-        appBundleID: String?
+        appBundleID: String?,
+        probePowerbox: Bool = true,
+        scanChildrenForSheets: Bool = true
     ) -> DialogWindowMatch<Node>? {
-        classifyCandidate(window, appBundleID: appBundleID, forcedSheet: false, inspectAttachedSheets: true)
+        classifyCandidate(
+            window,
+            appBundleID: appBundleID,
+            forcedSheet: false,
+            inspectAttachedSheets: true,
+            probePowerbox: probePowerbox,
+            scanChildrenForSheets: scanChildrenForSheets
+        )
     }
 
     private func classifyCandidate<Node: AXInspectableNode>(
         _ candidate: Node,
         appBundleID: String?,
         forcedSheet: Bool,
-        inspectAttachedSheets: Bool
+        inspectAttachedSheets: Bool,
+        probePowerbox: Bool,
+        scanChildrenForSheets: Bool
     ) -> DialogWindowMatch<Node>? {
         // Guard against screen-lock redacted AXApplication stubs or non-window elements.
         guard let role = candidate.role, role == "AXWindow" || role == "AXSheet" else {
@@ -484,37 +708,24 @@ public struct DialogDetector: Sendable {
             return nil
         }
 
-        let isSheet = forcedSheet || role == "AXSheet" || candidate.subrole == "AXSheet"
+        let candidateSubrole = candidate.subrole
+        let isSheet = forcedSheet || role == "AXSheet" || candidateSubrole == "AXSheet"
 
-        // 1. Check attached sheets first (e.g. document window presenting an Open/Save AXSheet).
-        if inspectAttachedSheets {
-            let attachedSheets = collectAttachedSheets(of: candidate)
-            for sheet in attachedSheets {
-                if let sheetMatch = classifyCandidate(
-                    sheet,
-                    appBundleID: appBundleID,
-                    forcedSheet: true,
-                    inspectAttachedSheets: false
-                ) {
-                    return sheetMatch
-                }
-            }
-        }
-
-        // Validate visible geometry before accepting this candidate itself.
-        guard
-            let frame = candidate.axFrame,
-            frame.size.width >= Self.minimumDialogSize.width,
-            frame.size.height >= Self.minimumDialogSize.height
-        else {
-            return nil
-        }
-
-        let ownerPID = candidate.pid
-
-        // 2. Primary locale-independent AXIdentifier match (`open-panel` / `save-panel`).
+        // 1. Primary O(1) fast path: explicit locale-independent AXIdentifier match
+        //    (`open-panel` / `save-panel` / FOS test panels) checked BEFORE scanning sheets or children!
+        //    Avoids touching ViewBridge/Powerbox `AXChildren` on freshly opened dialogs.
         if let exactKind = exactPanelKind(forIdentifier: candidateID) {
-            let isPowerbox = detectShallowPowerboxSignal(in: candidate, rootPID: ownerPID)
+            guard
+                let frame = candidate.axFrame,
+                frame.size.width >= Self.minimumDialogSize.width,
+                frame.size.height >= Self.minimumDialogSize.height
+            else {
+                return nil
+            }
+            let ownerPID = candidate.pid
+            let isPowerbox = probePowerbox
+                ? detectShallowPowerboxSignal(in: candidate, rootPID: ownerPID)
+                : false
             return DialogWindowMatch(
                 node: candidate,
                 dialogKind: exactKind,
@@ -528,19 +739,67 @@ public struct DialogDetector: Sendable {
             )
         }
 
+        // 2. Check attached sheets (e.g. document window presenting an Open/Save AXSheet).
+        if inspectAttachedSheets {
+            let attachedSheets = collectAttachedSheets(
+                of: candidate,
+                scanChildrenFallback: scanChildrenForSheets
+            )
+            for sheet in attachedSheets {
+                if let sheetMatch = classifyCandidate(
+                    sheet,
+                    appBundleID: appBundleID,
+                    forcedSheet: true,
+                    inspectAttachedSheets: false,
+                    probePowerbox: probePowerbox,
+                    scanChildrenForSheets: false
+                ) {
+                    return sheetMatch
+                }
+            }
+        }
+
         // 3. Exclude Finder's normal browser windows completely (only explicit open-panel/save-panel allowed above).
         if let appBundleID,
            appBundleID.caseInsensitiveCompare(Self.finderBundleIdentifier) == .orderedSame {
             return nil
         }
 
-        // 4. Reject non-dialog utility subroles before structural BFS.
-        if let subrole = candidate.subrole, Self.excludedSubroles.contains(subrole) {
+        // 4. Reject non-dialog utility subroles AND ordinary `AXStandardWindow` windows BEFORE structural BFS.
+        //    Prevents 120–773ms main-thread 480-IPC BFS freezes on normal document/browser/IDE windows.
+        if let candidateSubrole, Self.excludedSubroles.contains(candidateSubrole) {
+            return nil
+        }
+        if candidateSubrole == "AXStandardWindow" {
             return nil
         }
 
-        // 5. Structural fallback (bounded BFS: depth <= maxSearchDepth, nodes <= maxVisitedNodes).
-        let structural = runStructuralBFS(root: candidate, rootPID: ownerPID, isSheet: isSheet)
+        let isDialogLikeSurface = isSheet
+            || candidateSubrole == "AXDialog"
+            || candidateSubrole == "AXSystemDialog"
+            || candidate.isModal
+        guard isDialogLikeSurface else {
+            return nil
+        }
+
+        // Validate visible geometry before running structural BFS.
+        guard
+            let frame = candidate.axFrame,
+            frame.size.width >= Self.minimumDialogSize.width,
+            frame.size.height >= Self.minimumDialogSize.height
+        else {
+            return nil
+        }
+
+        let ownerPID = candidate.pid
+
+        // 5. Structural fallback (bounded BFS: depth <= maxSearchDepth, nodes <= maxVisitedNodes),
+        //    restricted strictly to dialog/sheet/modal surfaces lacking explicit panel identifiers.
+        let structural = runStructuralBFS(
+            root: candidate,
+            rootPID: ownerPID,
+            isDialogSurface: true
+        )
         guard let inferredKind = structural.dialogKind else {
             return nil
         }
@@ -569,7 +828,10 @@ public struct DialogDetector: Sendable {
         }
     }
 
-    private func collectAttachedSheets<Node: AXInspectableNode>(of window: Node) -> [Node] {
+    private func collectAttachedSheets<Node: AXInspectableNode>(
+        of window: Node,
+        scanChildrenFallback: Bool
+    ) -> [Node] {
         var result: [Node] = []
 
         func appendSheet(_ node: Node) {
@@ -583,6 +845,12 @@ public struct DialogDetector: Sendable {
 
         for sheet in window.sheets() {
             appendSheet(sheet)
+        }
+
+        // If `kAXSheets` already yielded sheets, or child scanning is disabled on the fast path,
+        // avoid up to 48 extra AX IPCs walking `AXChildren.prefix(24)`.
+        guard result.isEmpty && scanChildrenFallback else {
+            return result
         }
 
         // Some apps expose sheets as direct children with AXRole/AXSubrole == "AXSheet".
@@ -673,7 +941,7 @@ public struct DialogDetector: Sendable {
     private func runStructuralBFS<Node: AXInspectableNode>(
         root: Node,
         rootPID: pid_t?,
-        isSheet: Bool
+        isDialogSurface: Bool
     ) -> StructuralBFSResult {
         var queue: [(node: Node, depth: Int)] = [(root, 0)]
         var head = 0
@@ -832,7 +1100,6 @@ public struct DialogDetector: Sendable {
         }
 
         // Rule 5: Sheet/modal dialog fallback for Electron/Chromium when OK/Cancel identifiers are omitted.
-        let isDialogSurface = isSheet || root.isModal || root.subrole == "AXDialog" || root.subrole == "AXSystemDialog"
         if isDialogSurface {
             if (hasBrowserView && hasSidebar)
                 || (hasSplitGroup && hasOutline && (hasSingleDialogButton || hasSidebar || hasBrowserView))

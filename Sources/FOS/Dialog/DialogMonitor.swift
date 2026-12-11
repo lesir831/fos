@@ -39,9 +39,33 @@ public enum DialogEnvironmentEvent: Equatable, Sendable {
     case applicationDeactivated(RunningAppSnapshot)
     case applicationHidden(RunningAppSnapshot)
     case applicationUnhidden(RunningAppSnapshot)
+    case applicationTerminated(pid_t)
     case activeSpaceDidChange
     case ownApplicationStateChanged
     case ownWindowFocusChanged
+}
+
+/// Structured Accessibility notification delivered by `PerPIDAXObserver`, preserving both the
+/// notification name and originating `AXUIElement` through a single coalesced main-queue hop.
+public struct DialogAXNotificationEvent: @unchecked Sendable {
+    public let pid: pid_t
+    public let notification: String
+    public let element: AXUIElement?
+
+    public init(pid: pid_t, notification: String, element: AXUIElement? = nil) {
+        self.pid = pid
+        self.notification = notification
+        self.element = element
+    }
+}
+
+/// Rich dialog inspection result distinguishing a matched dialog, a transient emerging/animating
+/// candidate (eligible for fast exponential retry without poisoning `idleNegativeCache`), and a
+/// definitive non-dialog window.
+public enum DialogDetectionOutcome {
+    case matched(info: OpenSaveDialogInfo, axElement: AXUIElement?)
+    case transientCandidate
+    case none
 }
 
 /// Platform environment injected into `DialogMonitor` so live Accessibility/Workspace hooks
@@ -114,21 +138,142 @@ public protocol DialogMonitoringEnvironment: AnyObject {
         onEvent: @escaping @MainActor () -> Void
     )
     func stopAXObservers()
+
+    /// Rich dialog probe supporting direct-element inspection on `AXWindowCreated` / `AXSheetCreated`
+    /// and distinguishing transient emerging candidates from definitive non-dialog windows.
+    func probeDialog(
+        in app: RunningAppSnapshot,
+        allowBackgroundWindowFallback: Bool,
+        isIdleSafetyTick: Bool,
+        triggerNotification: String?,
+        candidateElement: AXUIElement?
+    ) -> DialogDetectionOutcome
+
+    /// Event-preserving AXObserver synchronization returning `true` when registration succeeded
+    /// (or when no foreign PID is required) and `false` when registration failed transiently and
+    /// should be retried with bounded exponential backoff.
+    @discardableResult
+    func updateAXObserversWithEvents(
+        foreignPID: pid_t?,
+        dialogElement: AXUIElement?,
+        dialogIsSheet: Bool,
+        onEvents: @escaping @MainActor ([DialogAXNotificationEvent]) -> Void
+    ) -> Bool
+
+    /// Single-IPC geometry-only frame read for active dialog `AXMoved` / `AXResized` callbacks,
+    /// returning the dialog's updated AppKit global frame (or `nil` to fall back to full inspection).
+    func readActiveDialogFrame(for dialog: OpenSaveDialogInfo, axElement: AXUIElement?) -> CGRect?
 }
 
 public extension DialogMonitoringEnvironment {
     var floatingBarHelperPID: pid_t? { nil }
     var statusMenuHelperPID: pid_t? { nil }
     var testDialogHelperPIDs: Set<pid_t> { [] }
+
+    func probeDialog(
+        in app: RunningAppSnapshot,
+        allowBackgroundWindowFallback: Bool,
+        isIdleSafetyTick: Bool,
+        triggerNotification: String?,
+        candidateElement: AXUIElement?
+    ) -> DialogDetectionOutcome {
+        if let result = detectDialog(
+            in: app,
+            allowBackgroundWindowFallback: allowBackgroundWindowFallback,
+            isIdleSafetyTick: isIdleSafetyTick
+        ) {
+            return .matched(info: result.info, axElement: result.axElement)
+        }
+        return .none
+    }
+
+    @discardableResult
+    func updateAXObserversWithEvents(
+        foreignPID: pid_t?,
+        dialogElement: AXUIElement?,
+        dialogIsSheet: Bool,
+        onEvents: @escaping @MainActor ([DialogAXNotificationEvent]) -> Void
+    ) -> Bool {
+        updateAXObservers(
+            foreignPID: foreignPID,
+            dialogElement: dialogElement,
+            dialogIsSheet: dialogIsSheet,
+            onEvent: {
+                onEvents([DialogAXNotificationEvent(
+                    pid: foreignPID ?? 0,
+                    notification: AXNotificationName.focusedWindowChanged,
+                    element: nil
+                )])
+            }
+        )
+        return true
+    }
+
+    func readActiveDialogFrame(for dialog: OpenSaveDialogInfo, axElement: AXUIElement?) -> CGRect? {
+        nil
+    }
 }
 
 // MARK: - Safe Per-PID AXObserver Wrapper
 
 private final class AXObserverCallbackBox: @unchecked Sendable {
-    var handler: (@MainActor () -> Void)?
+    let pid: pid_t
+    var isActive: Bool = true
+    var handler: (@MainActor ([DialogAXNotificationEvent]) -> Void)?
+    private var pendingEvents: [DialogAXNotificationEvent] = []
+    private var isFlushScheduled: Bool = false
 
-    init(handler: @escaping @MainActor () -> Void) {
+    init(pid: pid_t, handler: @escaping @MainActor ([DialogAXNotificationEvent]) -> Void) {
+        self.pid = pid
         self.handler = handler
+    }
+
+    /// Coalesces AX notifications delivered on the Main RunLoop into ONE `DispatchQueue.main.async`
+    /// flush preserving `(notification, element)` so callers never suffer a double async hop.
+    func enqueueFromMainRunLoop(notification: String, element: AXUIElement) {
+        guard isActive, handler != nil else { return }
+
+        if notification == AXNotificationName.moved || notification == AXNotificationName.resized {
+            if let existingIndex = pendingEvents.lastIndex(where: { $0.notification == notification }) {
+                pendingEvents[existingIndex] = DialogAXNotificationEvent(
+                    pid: pid,
+                    notification: notification,
+                    element: element
+                )
+            } else {
+                pendingEvents.append(DialogAXNotificationEvent(
+                    pid: pid,
+                    notification: notification,
+                    element: element
+                ))
+            }
+        } else {
+            pendingEvents.append(DialogAXNotificationEvent(
+                pid: pid,
+                notification: notification,
+                element: element
+            ))
+        }
+
+        guard !isFlushScheduled else { return }
+        isFlushScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            autoreleasepool {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isFlushScheduled = false
+                    let batch = self.pendingEvents
+                    self.pendingEvents.removeAll(keepingCapacity: true)
+                    guard self.isActive, !batch.isEmpty else { return }
+                    self.handler?(batch)
+                }
+            }
+        }
+    }
+
+    func clearPending() {
+        pendingEvents.removeAll(keepingCapacity: false)
+        isFlushScheduled = false
     }
 }
 
@@ -140,41 +285,36 @@ private func dialogMonitorAXCallback(
 ) {
     guard let refcon else { return }
     let box = Unmanaged<AXObserverCallbackBox>.fromOpaque(refcon).takeUnretainedValue()
-    DispatchQueue.main.async {
-        autoreleasepool {
-            MainActor.assumeIsolated {
-                box.handler?()
-            }
-        }
-    }
+    guard box.isActive else { return }
+    box.enqueueFromMainRunLoop(notification: notification as String, element: element)
 }
 
 /// Memory-safe RAII wrapper around a single PID's `AXObserver` attached to the main run loop.
 ///
-/// Only observes low-frequency window/app lifecycle events on the application element; high-frequency
-/// `AXMoved` / `AXResized` notifications are attached strictly to the active Open/Save dialog element
-/// (and its parent window if it is an `AXSheet`) and removed immediately when the dialog disappears.
+/// Only observes the 5 low-frequency window/sheet lifecycle events on the application element
+/// (omitting `AXUIElementDestroyed`, hide/deactivate duplicates already covered by `NSWorkspace`,
+/// and `AXMoved`/`AXResized`). High-frequency geometry and destroy notifications are attached
+/// strictly to the active Open/Save dialog element (and its parent window if it is an `AXSheet`)
+/// and removed immediately when the dialog disappears or focus leaves the app.
 private final class PerPIDAXObserver {
     let pid: pid_t
     private let observer: AXObserver
+    private let appElement: AXUIElement
     private let callbackBox: AXObserverCallbackBox
     private var appRegistrations: [(element: AXUIElement, notification: String)] = []
     private var dialogRegistrations: [(element: AXUIElement, notification: String)] = []
     private var isInvalidated = false
+    private(set) var isFullyRegistered = false
 
-    /// Low-frequency app-level AX events (intentionally omits `AXMoved` / `AXResized` so dragging
-    /// ordinary windows while idle produces zero AX callbacks).
+    /// Narrowed low-frequency app-level AX events: omits `AXUIElementDestroyed` (menu/popover/tooltip
+    /// destruction storms), `AXMoved`/`AXResized`, and app hide/show/deactivate events already handled
+    /// synchronously by `NSWorkspace`.
     private static let appNotifications: [String] = [
         AXNotificationName.focusedWindowChanged,
         AXNotificationName.mainWindowChanged,
         AXNotificationName.windowCreated,
         AXNotificationName.sheetCreated,
-        AXNotificationName.uiElementDestroyed,
-        AXNotificationName.windowMiniaturized,
-        AXNotificationName.windowDeminiaturized,
-        AXNotificationName.applicationHidden,
-        AXNotificationName.applicationShown,
-        AXNotificationName.applicationDeactivated
+        AXNotificationName.windowDeminiaturized
     ]
 
     /// High-frequency geometry + lifecycle events attached ONLY to the currently active dialog.
@@ -186,7 +326,7 @@ private final class PerPIDAXObserver {
         AXNotificationName.windowDeminiaturized
     ]
 
-    init?(pid: pid_t, onEvent: @escaping @MainActor () -> Void) {
+    init?(pid: pid_t, onEvents: @escaping @MainActor ([DialogAXNotificationEvent]) -> Void) {
         var created: AXObserver?
         let err = AXObserverCreate(pid, dialogMonitorAXCallback, &created)
         guard err == .success, let observer = created else {
@@ -195,20 +335,54 @@ private final class PerPIDAXObserver {
 
         self.pid = pid
         self.observer = observer
-        self.callbackBox = AXObserverCallbackBox(handler: onEvent)
-
-        let appElement = AccessibilityHelper.applicationElement(pid: pid)
-        let refcon = Unmanaged.passUnretained(callbackBox).toOpaque()
-
-        for notification in Self.appNotifications {
-            let addErr = AXObserverAddNotification(observer, appElement, notification as CFString, refcon)
-            if addErr == .success || addErr == .notificationAlreadyRegistered {
-                appRegistrations.append((appElement, notification))
-            }
-        }
+        self.appElement = AccessibilityHelper.applicationElement(
+            pid: pid,
+            timeout: AccessibilityHelper.passiveDetectionMessagingTimeout
+        )
+        self.callbackBox = AXObserverCallbackBox(pid: pid, handler: onEvents)
 
         let source = AXObserverGetRunLoopSource(observer)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+
+        registerMissingAppNotifications()
+        if appRegistrations.isEmpty {
+            invalidate()
+            return nil
+        }
+    }
+
+    /// Re-attempts any app-level notifications that transiently failed during app launch.
+    @discardableResult
+    func registerMissingAppNotifications() -> Bool {
+        guard !isInvalidated else { return false }
+        let refcon = Unmanaged.passUnretained(callbackBox).toOpaque()
+        var transientFailureCount = 0
+
+        for notification in Self.appNotifications {
+            if appRegistrations.contains(where: { $0.notification == notification }) {
+                continue
+            }
+            let addErr = AXObserverAddNotification(observer, appElement, notification as CFString, refcon)
+            if addErr == .success || addErr == .notificationAlreadyRegistered {
+                appRegistrations.append((appElement, notification))
+            } else if addErr != .notificationUnsupported {
+                transientFailureCount += 1
+            }
+        }
+
+        isFullyRegistered = (transientFailureCount == 0 && !appRegistrations.isEmpty)
+        return isFullyRegistered
+    }
+
+    func setActive(_ active: Bool, onEvents: (@MainActor ([DialogAXNotificationEvent]) -> Void)? = nil) {
+        guard !isInvalidated else { return }
+        if let onEvents {
+            callbackBox.handler = onEvents
+        }
+        callbackBox.isActive = active
+        if !active {
+            callbackBox.clearPending()
+        }
     }
 
     /// Replaces the currently observed dialog elements (removing previous registrations cleanly).
@@ -244,7 +418,9 @@ private final class PerPIDAXObserver {
     func invalidate() {
         guard !isInvalidated else { return }
         isInvalidated = true
+        callbackBox.isActive = false
         callbackBox.handler = nil
+        callbackBox.clearPending()
 
         clearDialogRegistrations()
         for (element, notification) in appRegistrations {
@@ -265,6 +441,12 @@ private final class PerPIDAXObserver {
 
 @MainActor
 public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment {
+    /// Maximum number of warm per-PID `AXObserver`s retained in the LRU pool (~1–2 KB each).
+    private static let maxCachedAXObservers = 8
+
+    /// TTL for cached positive `AXIsProcessTrusted()` checks before periodic re-verification.
+    private static let accessibilityTrustCacheTTL: TimeInterval = 10.0
+
     /// File manager / desktop bundle IDs whose normal browser windows never need structural BFS
     /// during idle safety-net ticks (explicit `open-panel`/`save-panel` and attached sheets are
     /// still detected immediately via AX events and identifier checks).
@@ -283,7 +465,10 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
     private final class ObserverTeardownBox: @unchecked Sendable {
         var workspaceObservers: [NSObjectProtocol] = []
         var defaultCenterObservers: [NSObjectProtocol] = []
-        var foreignAXObserver: PerPIDAXObserver?
+        var distributedObservers: [NSObjectProtocol] = []
+        var axObserverPool: [pid_t: PerPIDAXObserver] = [:]
+        var axObserverLRUOrder: [pid_t] = []
+        var activeForeignPID: pid_t?
 
         func stopWorkspaceAndAppObservers() {
             let work: @Sendable () -> Void = {
@@ -296,6 +481,11 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
                     NotificationCenter.default.removeObserver(token)
                 }
                 self.defaultCenterObservers.removeAll()
+
+                for token in self.distributedObservers {
+                    DistributedNotificationCenter.default().removeObserver(token)
+                }
+                self.distributedObservers.removeAll()
             }
             if Thread.isMainThread {
                 work()
@@ -304,10 +494,38 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
             }
         }
 
+        func removeAXObserver(for pid: pid_t) {
+            if let removed = axObserverPool.removeValue(forKey: pid) {
+                removed.invalidate()
+            }
+            axObserverLRUOrder.removeAll { $0 == pid }
+            if activeForeignPID == pid {
+                activeForeignPID = nil
+            }
+        }
+
+        func touchLRU(_ pid: pid_t) {
+            axObserverLRUOrder.removeAll { $0 == pid }
+            axObserverLRUOrder.append(pid)
+        }
+
+        func evictExcessLRUObservers(maxCount: Int, preserving preservedPID: pid_t?) {
+            while axObserverPool.count > maxCount {
+                guard let victimPID = axObserverLRUOrder.first(where: { $0 != preservedPID }) else {
+                    break
+                }
+                removeAXObserver(for: victimPID)
+            }
+        }
+
         func stopAXObservers() {
             let work: @Sendable () -> Void = {
-                self.foreignAXObserver?.invalidate()
-                self.foreignAXObserver = nil
+                for (_, observer) in self.axObserverPool {
+                    observer.invalidate()
+                }
+                self.axObserverPool.removeAll()
+                self.axObserverLRUOrder.removeAll()
+                self.activeForeignPID = nil
             }
             if Thread.isMainThread {
                 work()
@@ -327,7 +545,11 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
     private var observedDialogElement: AXUIElement?
     private var observedDialogIsSheet: Bool = false
     private var idleNegativeCache: IdleNegativeCache?
-    private var lastInspectionWindowList: [[String: Any]]?
+    private var lastInspectionWindowListRaw: AccessibilityHelper.RawWindowListSnapshot?
+    private var pidActivationPolicyCache: [pid_t: NSApplication.ActivationPolicy] = [:]
+    private var cachedScreenLocked: Bool?
+    private var cachedAccessibilityTrusted: Bool?
+    private var lastAccessibilityTrustCheckUptime: TimeInterval = -.infinity
 
     public init(
         detector: DialogDetector = DialogDetector(),
@@ -347,7 +569,20 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
     }
 
     public var isAccessibilityTrusted: Bool {
-        AccessibilityHelper.isProcessTrusted
+        let now = ProcessInfo.processInfo.systemUptime
+        if cachedAccessibilityTrusted == true,
+           (now - lastAccessibilityTrustCheckUptime) < Self.accessibilityTrustCacheTTL {
+            return true
+        }
+        let trusted = AccessibilityHelper.isProcessTrusted
+        cachedAccessibilityTrusted = trusted
+        lastAccessibilityTrustCheckUptime = now
+        return trusted
+    }
+
+    private func invalidateAccessibilityTrustCache() {
+        cachedAccessibilityTrusted = nil
+        lastAccessibilityTrustCheckUptime = -.infinity
     }
 
     public var isOwnApplicationActive: Bool {
@@ -395,7 +630,10 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
 
     @discardableResult
     public func requestAccessibilityPermission() -> Bool {
-        AccessibilityHelper.requestAccessibilityPermission(prompt: true)
+        let trusted = AccessibilityHelper.requestAccessibilityPermission(prompt: true)
+        cachedAccessibilityTrusted = trusted
+        lastAccessibilityTrustCheckUptime = ProcessInfo.processInfo.systemUptime
+        return trusted
     }
 
     @discardableResult
@@ -404,7 +642,10 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
     }
 
     public func isScreenLocked() -> Bool {
-        AccessibilityHelper.isScreenLocked()
+        if let cachedScreenLocked {
+            return cachedScreenLocked
+        }
+        return AccessibilityHelper.isScreenLocked()
     }
 
     public func frontmostApplication() -> RunningAppSnapshot? {
@@ -421,7 +662,7 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
 
     public func invalidateIdleInspectionCache() {
         idleNegativeCache = nil
-        lastInspectionWindowList = nil
+        lastInspectionWindowListRaw = nil
     }
 
     public func detectDialog(
@@ -429,99 +670,237 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
         allowBackgroundWindowFallback: Bool,
         isIdleSafetyTick: Bool
     ) -> (info: OpenSaveDialogInfo, axElement: AXUIElement?)? {
+        switch probeDialog(
+            in: app,
+            allowBackgroundWindowFallback: allowBackgroundWindowFallback,
+            isIdleSafetyTick: isIdleSafetyTick,
+            triggerNotification: nil,
+            candidateElement: nil
+        ) {
+        case .matched(let info, let axElement):
+            return (info, axElement)
+        case .transientCandidate, .none:
+            return nil
+        }
+    }
+
+    public func probeDialog(
+        in app: RunningAppSnapshot,
+        allowBackgroundWindowFallback: Bool,
+        isIdleSafetyTick: Bool,
+        triggerNotification: String?,
+        candidateElement: AXUIElement?
+    ) -> DialogDetectionOutcome {
         autoreleasepool {
-            lastInspectionWindowList = nil
+            lastInspectionWindowListRaw = nil
 
             guard !app.isHidden else {
-                return nil
+                return .none
             }
 
             // CRITICAL: Never walk `ownPID`'s ViewBridge remote AX children (`NSVBOpenPanel` / `openAndSavePanelService`)
             // or our own floating-bar helper's AX tree from the main thread.
             if app.pid == ownPID {
-                return detectOwnAppKitDialog().map { ($0, nil) }
+                if let own = detectOwnAppKitDialog() {
+                    return .matched(info: own, axElement: nil)
+                }
+                return .none
             }
             if let helperPID = floatingBarHelperPID, app.pid == helperPID {
-                return nil
+                return .none
             }
             if let menuPID = statusMenuHelperPID, app.pid == menuPID {
-                return nil
+                return .none
             }
 
-            let appElement = AccessibilityHelper.applicationElement(pid: app.pid)
-            let focusedElement = AccessibilityHelper.elementAttribute(appElement, AXAttributeName.focusedWindow)
+            let passiveTimeout = AccessibilityHelper.passiveDetectionMessagingTimeout
+            var lazyRawWindowList: AccessibilityHelper.RawWindowListSnapshot?
 
-            // Ultra-cheap idle safety-net fast path (~2 AX attribute reads, 0 BFS, 0 CGWindowList calls):
-            // if the exact same non-dialog focused window is still focused with no attached sheets, skip immediately.
+            func ensureRawWindowList() -> AccessibilityHelper.RawWindowListSnapshot? {
+                if let existing = lazyRawWindowList {
+                    return existing
+                }
+                let fresh = AccessibilityHelper.onScreenWindowListRaw()
+                lazyRawWindowList = fresh
+                return fresh
+            }
+
+            let rawWindowNumberResolver: (pid_t, CGRect) -> CGWindowID? = { pid, axFrame in
+                guard let snapshot = ensureRawWindowList() else { return nil }
+                return AccessibilityHelper.matchWindowNumber(in: snapshot, ownerPID: pid, axFrame: axFrame)
+            }
+
+            let rawPowerboxResolver: (pid_t, CGRect) -> Bool = { _, axFrame in
+                guard let snapshot = ensureRawWindowList() else { return false }
+                return AccessibilityHelper.hasOverlappingPowerboxWindow(in: snapshot, axFrame: axFrame)
+            }
+
+            let isCreationTrigger = (triggerNotification == AXNotificationName.windowCreated)
+                || (triggerNotification == AXNotificationName.sheetCreated)
+            let isSheetTrigger = (triggerNotification == AXNotificationName.sheetCreated)
+
+            // 1. Direct-candidate fast path on `AXWindowCreated` / `AXSheetCreated`:
+            //    Inspect the newly created window/sheet in ONE batched AX IPC before `kAXFocusedWindow` updates!
+            if isCreationTrigger, let candidateElement {
+                let (candNode, candErr) = LiveAXNode.withBatchedWindowAttributes(
+                    candidateElement,
+                    timeout: passiveTimeout
+                )
+                if candErr == .apiDisabled {
+                    invalidateAccessibilityTrustCache()
+                    idleNegativeCache = nil
+                    return .none
+                }
+                if candErr == .cannotComplete {
+                    idleNegativeCache = nil
+                    return .transientCandidate
+                }
+                if candErr == .success {
+                    if let detected = detector.classifyDirectCandidate(
+                        candNode,
+                        appPID: app.pid,
+                        appBundleID: app.bundleIdentifier,
+                        appName: app.localizedName,
+                        windowNumberResolver: rawWindowNumberResolver,
+                        powerboxResolver: rawPowerboxResolver,
+                        probePowerbox: false,
+                        scanChildrenForSheets: isSheetTrigger
+                    ) {
+                        idleNegativeCache = nil
+                        lastInspectionWindowListRaw = lazyRawWindowList
+                        return .matched(info: detected.info, axElement: detected.node.element)
+                    }
+                    if detector.isTransientDialogCandidate(candNode) {
+                        idleNegativeCache = nil
+                        return .transientCandidate
+                    }
+                }
+            }
+
+            let appElement = AccessibilityHelper.applicationElement(pid: app.pid, timeout: passiveTimeout)
+            let (focusedElement, focusedErr) = AccessibilityHelper.elementAttributeWithError(
+                appElement,
+                AXAttributeName.focusedWindow,
+                timeout: passiveTimeout
+            )
+            if focusedErr == .apiDisabled {
+                invalidateAccessibilityTrustCache()
+                idleNegativeCache = nil
+                return .none
+            }
+            if focusedErr == .cannotComplete {
+                idleNegativeCache = nil
+                return (triggerNotification != nil) ? .transientCandidate : .none
+            }
+
+            // Ultra-cheap idle safety-net fast path (~2 batched AX IPCs, 0 BFS, 0 CGWindowList calls):
+            // if the exact same settled non-dialog focused window is still focused with no attached sheets, skip immediately.
             if isIdleSafetyTick && !allowBackgroundWindowFallback {
                 let isKnownFileManager = app.bundleIdentifier.map {
                     Self.idleFileManagerBundleIDs.contains($0.lowercased())
                 } ?? false
 
                 if let focusedElement {
-                    let sheets = AccessibilityHelper.elementsAttribute(focusedElement, AXAttributeName.sheets)
-                    if sheets.isEmpty {
+                    let fastCheck = AccessibilityHelper.copyIdentifierAndSheets(
+                        focusedElement,
+                        timeout: passiveTimeout
+                    )
+                    if fastCheck.error == .apiDisabled {
+                        invalidateAccessibilityTrustCache()
+                        idleNegativeCache = nil
+                        return .none
+                    }
+                    if fastCheck.error == .success && fastCheck.sheets.isEmpty {
                         if let cache = idleNegativeCache,
                            cache.pid == app.pid,
                            CFEqual(cache.focusedWindow, focusedElement) {
-                            return nil
+                            return .none
                         }
                         if isKnownFileManager {
-                            let focusedID = AccessibilityHelper.stringAttribute(focusedElement, AXAttributeName.identifier)
-                            let isExplicitPanel = (focusedID == DialogDetector.openPanelIdentifier)
-                                || (focusedID == DialogDetector.savePanelIdentifier)
+                            let isExplicitPanel = (fastCheck.identifier == DialogDetector.openPanelIdentifier)
+                                || (fastCheck.identifier == DialogDetector.savePanelIdentifier)
                             if !isExplicitPanel {
-                                idleNegativeCache = IdleNegativeCache(pid: app.pid, focusedWindow: focusedElement)
-                                return nil
+                                return .none
                             }
                         }
                     }
                 } else if isKnownFileManager {
-                    return nil
+                    return .none
                 }
             }
 
-            let appNode = LiveAXNode(appElement)
-            let prefetchedFocused: LiveAXNode? = focusedElement.map(LiveAXNode.init)
+            let appNode = LiveAXNode(appElement, timeout: passiveTimeout)
+            var prefetchedFocused: LiveAXNode?
+            var focusedAttrsError: AXError = .success
 
-            // Lazily capture CGWindowList ONLY if an Open/Save dialog actually matches (0 calls when idle!).
-            var lazyWindowList: [[String: Any]]?
+            if let focusedElement {
+                let batched = LiveAXNode.withBatchedWindowAttributes(
+                    focusedElement,
+                    timeout: passiveTimeout
+                )
+                if batched.error == .apiDisabled {
+                    invalidateAccessibilityTrustCache()
+                    idleNegativeCache = nil
+                    return .none
+                }
+                if batched.error == .cannotComplete {
+                    idleNegativeCache = nil
+                    return (triggerNotification != nil) ? .transientCandidate : .none
+                }
+                prefetchedFocused = batched.node
+                focusedAttrsError = batched.error
+            }
+
             let detected = detector.detectDialog(
                 inApp: appNode,
                 appPID: app.pid,
                 appBundleID: app.bundleIdentifier,
                 appName: app.localizedName,
-                windowNumberResolver: { pid, axFrame in
-                    let list = lazyWindowList ?? {
-                        let fresh = AccessibilityHelper.onScreenWindowList()
-                        lazyWindowList = fresh
-                        return fresh
-                    }()
-                    return AccessibilityHelper.matchWindowNumber(in: list, ownerPID: pid, axFrame: axFrame)
-                },
+                windowNumberResolver: rawWindowNumberResolver,
+                powerboxResolver: rawPowerboxResolver,
                 allowBackgroundWindowFallback: allowBackgroundWindowFallback,
-                prefetchedFocusedWindow: .some(prefetchedFocused)
+                prefetchedFocusedWindow: .some(prefetchedFocused),
+                probePowerbox: false,
+                scanChildrenForSheets: isSheetTrigger
             )
 
             guard let detected else {
-                if let focusedElement {
-                    let focusedID = AccessibilityHelper.stringAttribute(focusedElement, AXAttributeName.identifier)
-                    let isPassThrough = focusedID.map {
-                        DialogDetector.passThroughFocusedWindowIdentifiers.contains($0)
-                    } ?? false
-                    if !isPassThrough {
+                if let prefetchedFocused, let focusedElement {
+                    if detector.isTransientDialogCandidate(prefetchedFocused) {
+                        idleNegativeCache = nil
+                        return .transientCandidate
+                    }
+                    // Strictly non-poisoning cache rule: NEVER store explicit panel IDs, sheets,
+                    // dialogs, nil/small frames, or AX errors into `idleNegativeCache`.
+                    if detector.isSafeForIdleNegativeCache(prefetchedFocused, axError: focusedAttrsError) {
                         idleNegativeCache = IdleNegativeCache(pid: app.pid, focusedWindow: focusedElement)
+                    } else {
+                        idleNegativeCache = nil
                     }
                 } else {
                     idleNegativeCache = nil
+                    if isCreationTrigger {
+                        return .transientCandidate
+                    }
                 }
-                return nil
+                return .none
             }
 
             idleNegativeCache = nil
-            lastInspectionWindowList = lazyWindowList
-            return (detected.info, detected.node.element)
+            lastInspectionWindowListRaw = lazyRawWindowList
+            return .matched(info: detected.info, axElement: detected.node.element)
         }
+    }
+
+    public func readActiveDialogFrame(for dialog: OpenSaveDialogInfo, axElement: AXUIElement?) -> CGRect? {
+        guard let axElement else { return nil }
+        let (axRect, err) = AccessibilityHelper.axFrameWithError(of: axElement)
+        if err == .apiDisabled {
+            invalidateAccessibilityTrustCache()
+            return nil
+        }
+        guard err == .success, let axRect else { return nil }
+        return ScreenCoordinateConverter.axToAppKit(axRect)
     }
 
     /// Detects FOS's own in-process `NSOpenPanel` / `NSSavePanel` ("Test Open/Save Dialog")
@@ -590,8 +969,11 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
                 return true
             }
 
-            let windowList = lastInspectionWindowList ?? AccessibilityHelper.onScreenWindowList()
-            lastInspectionWindowList = nil
+            let rawSnapshot = lastInspectionWindowListRaw ?? AccessibilityHelper.onScreenWindowListRaw()
+            lastInspectionWindowListRaw = nil
+            guard let rawSnapshot else {
+                return true
+            }
 
             var ignoredPIDs: Set<pid_t> = []
             if let helperPID = floatingBarHelperPID {
@@ -601,38 +983,33 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
                 ignoredPIDs.insert(menuPID)
             }
 
-            // Identify inactive `.accessory`/`.prohibited` daemons (e.g., transparent full-screen cursor
-            // overlays like Cua Driver) so they never falsely register as opaque occluders below modal layers.
-            let pidKey = kCGWindowOwnerPID as String
-            var inspectedPIDs: Set<pid_t> = [ownPID, dialog.pid]
-            if let hostPID = dialog.hostAppPID {
-                inspectedPIDs.insert(hostPID)
-            }
-            inspectedPIDs.formUnion(ignoredPIDs)
-
-            var inactiveNonRegularPIDs: Set<pid_t> = []
-            for entry in windowList {
-                guard let entryPID = (entry[pidKey] as? NSNumber)?.int32Value,
-                      entryPID > 0,
-                      inspectedPIDs.insert(entryPID).inserted else {
-                    continue
-                }
-                if let app = NSRunningApplication(processIdentifier: entryPID),
-                   app.activationPolicy != .regular,
-                   !app.isActive {
-                    inactiveNonRegularPIDs.insert(entryPID)
-                }
-            }
+            let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
 
             return AccessibilityHelper.isWindowVisibleOnScreen(
-                in: windowList,
+                in: rawSnapshot,
                 windowNumber: dialog.windowNumber,
                 ownerPID: dialog.pid,
                 hostAppPID: dialog.hostAppPID,
                 axFrame: dialog.axFrame(),
                 ownPID: ownPID,
                 ignoredPIDs: ignoredPIDs,
-                inactiveNonRegularPIDs: inactiveNonRegularPIDs
+                isInactiveNonRegularPID: { [weak self] entryPID in
+                    guard let self else { return false }
+                    let policy: NSApplication.ActivationPolicy
+                    if let cached = self.pidActivationPolicyCache[entryPID] {
+                        policy = cached
+                    } else if let app = NSRunningApplication(processIdentifier: entryPID) {
+                        policy = app.activationPolicy
+                        if self.pidActivationPolicyCache.count >= 256 {
+                            self.pidActivationPolicyCache.removeAll(keepingCapacity: true)
+                        }
+                        self.pidActivationPolicyCache[entryPID] = policy
+                    } else {
+                        return false
+                    }
+                    guard policy != .regular else { return false }
+                    return frontmostPID != entryPID
+                }
             )
         }
     }
@@ -654,6 +1031,7 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
     public func startWorkspaceObserver(onEvent: @escaping @MainActor (DialogEnvironmentEvent) -> Void) {
         stopWorkspaceObserver()
 
+        cachedScreenLocked = AccessibilityHelper.isScreenLocked()
         let wsCenter = NSWorkspace.shared.notificationCenter
 
         let appEventSpecs: [(Notification.Name, @Sendable (RunningAppSnapshot) -> DialogEnvironmentEvent)] = [
@@ -675,6 +1053,23 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
             teardownBox.workspaceObservers.append(token)
         }
 
+        let terminateToken = wsCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            let pid = app.processIdentifier
+            MainActor.assumeIsolated {
+                self?.teardownBox.removeAXObserver(for: pid)
+                self?.pidActivationPolicyCache.removeValue(forKey: pid)
+                onEvent(.applicationTerminated(pid))
+            }
+        }
+        teardownBox.workspaceObservers.append(terminateToken)
+
         let spaceToken = wsCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification,
             object: nil,
@@ -685,6 +1080,53 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
             }
         }
         teardownBox.workspaceObservers.append(spaceToken)
+
+        let sessionResignToken = wsCenter.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.cachedScreenLocked = true
+            }
+        }
+        teardownBox.workspaceObservers.append(sessionResignToken)
+
+        let sessionActiveToken = wsCenter.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.cachedScreenLocked = AccessibilityHelper.isScreenLocked()
+                onEvent(.activeSpaceDidChange)
+            }
+        }
+        teardownBox.workspaceObservers.append(sessionActiveToken)
+
+        let distributedCenter = DistributedNotificationCenter.default()
+        let screenLockedToken = distributedCenter.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.cachedScreenLocked = true
+            }
+        }
+        teardownBox.distributedObservers.append(screenLockedToken)
+
+        let screenUnlockedToken = distributedCenter.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.cachedScreenLocked = false
+                onEvent(.activeSpaceDidChange)
+            }
+        }
+        teardownBox.distributedObservers.append(screenUnlockedToken)
 
         let defaultCenter = NotificationCenter.default
         let ownAppNotifications: [Notification.Name] = [
@@ -718,6 +1160,8 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
 
     public func stopWorkspaceObserver() {
         teardownBox.stopWorkspaceAndAppObservers()
+        cachedScreenLocked = nil
+        pidActivationPolicyCache.removeAll()
     }
 
     public func updateAXObservers(
@@ -726,28 +1170,68 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
         dialogIsSheet: Bool,
         onEvent: @escaping @MainActor () -> Void
     ) {
-        // Update foreign PID observer only when the target foreign PID changes.
-        // We intentionally do NOT install an AXObserver on `ownPID` or `floatingBarHelperPID`.
-        if let foreignPID, foreignPID != ownPID, foreignPID != floatingBarHelperPID, foreignPID != statusMenuHelperPID {
-            if teardownBox.foreignAXObserver?.pid != foreignPID {
-                teardownBox.foreignAXObserver?.invalidate()
-                teardownBox.foreignAXObserver = PerPIDAXObserver(pid: foreignPID, onEvent: onEvent)
-                observedDialogElement = nil
-                observedDialogIsSheet = false
+        _ = updateAXObserversWithEvents(
+            foreignPID: foreignPID,
+            dialogElement: dialogElement,
+            dialogIsSheet: dialogIsSheet,
+            onEvents: { _ in onEvent() }
+        )
+    }
+
+    @discardableResult
+    public func updateAXObserversWithEvents(
+        foreignPID: pid_t?,
+        dialogElement: AXUIElement?,
+        dialogIsSheet: Bool,
+        onEvents: @escaping @MainActor ([DialogAXNotificationEvent]) -> Void
+    ) -> Bool {
+        // Deactivate previous active foreign observer (clearing its per-dialog move/resize
+        // registrations while keeping its 5 low-frequency app notifications warm in the LRU pool).
+        if let previousPID = teardownBox.activeForeignPID, previousPID != foreignPID {
+            if let previousObserver = teardownBox.axObserverPool[previousPID] {
+                previousObserver.clearDialogRegistrations()
+                previousObserver.setActive(false)
             }
-        } else {
-            teardownBox.foreignAXObserver?.invalidate()
-            teardownBox.foreignAXObserver = nil
+            teardownBox.activeForeignPID = nil
             observedDialogElement = nil
             observedDialogIsSheet = false
-            return
         }
 
-        guard let foreignObserver = teardownBox.foreignAXObserver else {
+        // Never install an AXObserver on `ownPID`, `floatingBarHelperPID`, or `statusMenuHelperPID`.
+        guard let foreignPID,
+              foreignPID != ownPID,
+              foreignPID != floatingBarHelperPID,
+              foreignPID != statusMenuHelperPID else {
             observedDialogElement = nil
             observedDialogIsSheet = false
-            return
+            return true
         }
+
+        let foreignObserver: PerPIDAXObserver
+        let registrationSucceeded: Bool
+
+        if let cached = teardownBox.axObserverPool[foreignPID] {
+            foreignObserver = cached
+            cached.setActive(true, onEvents: onEvents)
+            teardownBox.touchLRU(foreignPID)
+            registrationSucceeded = cached.isFullyRegistered || cached.registerMissingAppNotifications()
+        } else {
+            guard let created = PerPIDAXObserver(pid: foreignPID, onEvents: onEvents) else {
+                observedDialogElement = nil
+                observedDialogIsSheet = false
+                return false
+            }
+            foreignObserver = created
+            teardownBox.axObserverPool[foreignPID] = created
+            teardownBox.touchLRU(foreignPID)
+            teardownBox.evictExcessLRUObservers(
+                maxCount: Self.maxCachedAXObservers,
+                preserving: foreignPID
+            )
+            registrationSucceeded = created.isFullyRegistered
+        }
+
+        teardownBox.activeForeignPID = foreignPID
 
         // Attach move/resize/destroy notifications directly to the active dialog element
         // (and its parent document window when it is an attached AXSheet), or clear them when idle.
@@ -762,7 +1246,11 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
                     targets.append(dialogElement)
                 }
                 if dialogIsSheet,
-                   let parent = AccessibilityHelper.elementAttribute(dialogElement, AXAttributeName.parent),
+                   let parent = AccessibilityHelper.elementAttribute(
+                       dialogElement,
+                       AXAttributeName.parent,
+                       timeout: AccessibilityHelper.passiveDetectionMessagingTimeout
+                   ),
                    AccessibilityHelper.pid(of: parent) == foreignObserver.pid,
                    !targets.contains(where: { CFEqual($0, parent) }) {
                     targets.append(parent)
@@ -774,6 +1262,8 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
             observedDialogIsSheet = false
             foreignObserver.clearDialogRegistrations()
         }
+
+        return registrationSucceeded
     }
 
     public func stopAXObservers() {
@@ -781,7 +1271,7 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
         observedDialogElement = nil
         observedDialogIsSheet = false
         idleNegativeCache = nil
-        lastInspectionWindowList = nil
+        lastInspectionWindowListRaw = nil
     }
 }
 
@@ -790,16 +1280,19 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
 /// Real-time, event-driven macOS Open/Save dialog tracker conforming to `DialogTracking`.
 ///
 /// Combines:
-/// - `NSWorkspace` activation, deactivation, hide/unhide, and active Space change notifications
+/// - `NSWorkspace` activation, deactivation, hide/unhide, termination, and active Space change notifications
 /// - In-process `NSApplication` & `NSWindow` focus notifications for FOS's own windows (0ms)
-/// - Per-frontmost-app `AXObserver` (`AXFocusedWindowChanged`, `AXMainWindowChanged`, `AXWindowCreated`,
-///   `AXSheetCreated`, `AXUIElementDestroyed`, `AXWindowMiniaturized`, `AXWindowDeminiaturized`,
-///   `AXApplicationHidden`, `AXApplicationShown`, `AXApplicationDeactivated`), attaching `AXMoved`/
-///   `AXResized` strictly while a dialog is active
+/// - LRU-pooled per-PID `AXObserver` (`AXFocusedWindowChanged`, `AXMainWindowChanged`, `AXWindowCreated`,
+///   `AXSheetCreated`, `AXWindowDeminiaturized`), preserving `(notification, element)` through ONE
+///   coalesced main-queue hop and attaching `AXMoved`/`AXResized`/`AXUIElementDestroyed` strictly to the
+///   active dialog element (+ parent window if an `AXSheet`)
+/// - Bounded exponential fast-retry burst (`8ms -> 16ms -> 32ms -> 64ms -> 128ms`) for early/transient
+///   dialog appearance misses, plus bounded AXObserver registration retry (`50ms -> 150ms -> 400ms`)
+/// - 1-IPC geometry-only fast path for active dialog `AXMoved`/`AXResized` updates
 /// - Low-frequency idle safety-net timer (default `2.0s`, checking only `kAXFocusedWindow` with
-///   unchanged-window skipping) and active tracking timer (default `120ms`, enabled ONLY while a
-///   dialog is visible)
-/// - WindowServer on-screen & occlusion verification + screen-lock guard
+///   non-poisoning unchanged-window skipping) and active tracking timer (default `120ms`, enabled ONLY
+///   while a dialog is visible)
+/// - Zero-bridging WindowServer on-screen & occlusion verification + cached screen-lock guard
 @MainActor
 public final class DialogMonitor: DialogTracking {
     /// Default low-frequency safety-net polling interval when completely idle (2.0s).
@@ -808,8 +1301,17 @@ public final class DialogMonitor: DialogTracking {
     /// Default active tracking interval while an Open/Save dialog is visible (120ms).
     public static let defaultActivePollInterval: TimeInterval = 0.12
 
+    /// Bounded exponential retry delays for transient dialog appearance misses
+    /// (e.g. early `AXWindowCreated`/`AXSheetCreated` before `axFrame >= 180x120` or `CGWindowList` mapping).
+    public static let defaultTransientRetryDelays: [TimeInterval] = [0.008, 0.016, 0.032, 0.064, 0.128]
+
+    /// Bounded exponential retry delays when `PerPIDAXObserver` registration fails transiently on a launching/busy app.
+    public static let defaultObserverRetryDelays: [TimeInterval] = [0.050, 0.150, 0.400]
+
     private final class ResourceBox: @unchecked Sendable {
         var pollTimer: Timer?
+        var transientRetryWorkItem: DispatchWorkItem?
+        var observerRetryWorkItem: DispatchWorkItem?
         var testDialogObserver: NSObjectProtocol?
         var externalFloatingBarObserver: NSObjectProtocol?
         weak var environment: (any DialogMonitoringEnvironment)?
@@ -818,6 +1320,10 @@ public final class DialogMonitor: DialogTracking {
             let work: @Sendable () -> Void = {
                 self.pollTimer?.invalidate()
                 self.pollTimer = nil
+                self.transientRetryWorkItem?.cancel()
+                self.transientRetryWorkItem = nil
+                self.observerRetryWorkItem?.cancel()
+                self.observerRetryWorkItem = nil
                 if let observer = self.testDialogObserver {
                     NotificationCenter.default.removeObserver(observer)
                     self.testDialogObserver = nil
@@ -854,6 +1360,12 @@ public final class DialogMonitor: DialogTracking {
     /// Minimum coordinate/dimension delta (in points) required to emit `dialogDidMoveOrResize`.
     public let frameChangeThreshold: CGFloat
 
+    /// Bounded exponential retry schedule for transient dialog appearance misses.
+    public let transientRetryDelays: [TimeInterval]
+
+    /// Bounded exponential retry schedule for failed AXObserver registrations.
+    public let observerRetryDelays: [TimeInterval]
+
     /// Current polling interval scheduled on the timer (exposed for diagnostics and unit tests).
     public private(set) var currentPollInterval: TimeInterval?
 
@@ -868,6 +1380,16 @@ public final class DialogMonitor: DialogTracking {
     private var isCoalescedRefreshScheduled: Bool = false
     private var isInspecting: Bool = false
 
+    // Bounded fast-retry burst state for transient dialog appearance misses.
+    private var transientRetryAttempt: Int = 0
+    private var transientRetryTargetPID: pid_t?
+    private var transientRetryCandidateElement: AXUIElement?
+    private var transientRetryTriggerNotification: String?
+
+    // Bounded retry state for transient AXObserver registration failures.
+    private var observerRetryAttempt: Int = 0
+    private var observerRetryTargetPID: pid_t?
+
     public convenience init() {
         self.init(environment: LiveDialogMonitoringEnvironment())
     }
@@ -876,13 +1398,17 @@ public final class DialogMonitor: DialogTracking {
         environment: any DialogMonitoringEnvironment,
         idlePollInterval: TimeInterval = DialogMonitor.defaultIdlePollInterval,
         activePollInterval: TimeInterval = DialogMonitor.defaultActivePollInterval,
-        frameChangeThreshold: CGFloat = 0.5
+        frameChangeThreshold: CGFloat = 0.5,
+        transientRetryDelays: [TimeInterval] = DialogMonitor.defaultTransientRetryDelays,
+        observerRetryDelays: [TimeInterval] = DialogMonitor.defaultObserverRetryDelays
     ) {
         self.environment = environment
         self.resources.environment = environment
         self.idlePollInterval = max(0.02, idlePollInterval)
         self.activePollInterval = max(0.02, activePollInterval)
         self.frameChangeThreshold = max(0.0, frameChangeThreshold)
+        self.transientRetryDelays = transientRetryDelays
+        self.observerRetryDelays = observerRetryDelays
     }
 
     deinit {
@@ -966,6 +1492,8 @@ public final class DialogMonitor: DialogTracking {
         FOSLogger.dialog.info("DialogMonitor stopping")
         isRunning = false
         isCoalescedRefreshScheduled = false
+        cancelTransientRetry()
+        cancelObserverRetry()
 
         resources.pollTimer?.invalidate()
         resources.pollTimer = nil
@@ -1011,7 +1539,13 @@ public final class DialogMonitor: DialogTracking {
 
         switch event {
         case .applicationActivated(let app):
+            if transientRetryTargetPID != app.pid {
+                cancelTransientRetry()
+            }
             if app.pid != environment.ownPID && app.pid != environment.floatingBarHelperPID && app.pid != environment.statusMenuHelperPID {
+                if lastForeignApp?.pid != app.pid {
+                    cancelObserverRetry()
+                }
                 lastForeignApp = app
                 if environment.isAccessibilityTrusted {
                     syncAXObserversIfNeeded(force: false)
@@ -1022,13 +1556,33 @@ public final class DialogMonitor: DialogTracking {
             performInspectionCycle(isIdleSafetyTick: false)
 
         case .applicationDeactivated(let app):
-            // Only re-inspect if the deactivated app owns the currently active dialog or FOS itself.
-            if activeDialog != nil || app.pid == environment.ownPID || app.pid == environment.floatingBarHelperPID || app.pid == environment.statusMenuHelperPID {
+            // Avoid redundant full inspection of the incoming foreign app (which `.applicationActivated`
+            // handles immediately afterward): if the deactivated app owned our active dialog and another
+            // foreign app is now frontmost, dismiss in 0ms without scanning the incoming app twice.
+            if let current = activeDialog,
+               (activeDialogHostPID() == app.pid || current.pid == app.pid) {
+                let frontmostPID = environment.frontmostApplication()?.pid
+                let isOwnOrHelperFrontmost = frontmostPID == environment.ownPID
+                    || (environment.floatingBarHelperPID != nil && frontmostPID == environment.floatingBarHelperPID)
+                    || (environment.statusMenuHelperPID != nil && frontmostPID == environment.statusMenuHelperPID)
+                if isOwnOrHelperFrontmost {
+                    performInspectionCycle(isIdleSafetyTick: false)
+                } else if frontmostPID != app.pid {
+                    cancelTransientRetry()
+                    applyDetectionResult(info: nil, axElement: nil)
+                    schedulePollTimer(interval: idlePollInterval)
+                    if environment.isAccessibilityTrusted {
+                        syncAXObserversIfNeeded(force: false)
+                    }
+                }
+            } else if activeDialog != nil,
+                      (app.pid == environment.ownPID || app.pid == environment.floatingBarHelperPID || app.pid == environment.statusMenuHelperPID) {
                 performInspectionCycle(isIdleSafetyTick: false)
             }
 
         case .applicationHidden(let app):
             if let trackedHost = activeDialogHostPID(), trackedHost == app.pid || app.pid == environment.ownPID {
+                cancelTransientRetry()
                 performInspectionCycle(isIdleSafetyTick: false)
             }
 
@@ -1043,12 +1597,77 @@ public final class DialogMonitor: DialogTracking {
             }
             performInspectionCycle(isIdleSafetyTick: false)
 
+        case .applicationTerminated(let pid):
+            if transientRetryTargetPID == pid {
+                cancelTransientRetry()
+            }
+            if observerRetryTargetPID == pid {
+                cancelObserverRetry()
+            }
+            if lastForeignApp?.pid == pid {
+                lastForeignApp = nil
+                lastSyncedForeignPID = nil
+                hasSyncedAXObservers = false
+            }
+            if activeDialogHostPID() == pid || activeDialog?.pid == pid {
+                performInspectionCycle(isIdleSafetyTick: false)
+            }
+
         case .activeSpaceDidChange:
             performInspectionCycle(isIdleSafetyTick: false)
 
         case .ownApplicationStateChanged, .ownWindowFocusChanged:
             performInspectionCycle(isIdleSafetyTick: false)
         }
+    }
+
+    private func handleAXNotificationEvents(_ events: [DialogAXNotificationEvent]) {
+        guard isRunning, !events.isEmpty else { return }
+
+        // 1. Active dialog 1-IPC geometry-only fast path (`AXMoved` / `AXResized` ONLY):
+        //    Updates the floating bar frame in ~0.15ms without re-running detection, `CGWindowList`,
+        //    `isScreenLocked`, or `AXIsProcessTrusted`.
+        let isGeometryOnly = events.allSatisfy {
+            $0.notification == AXNotificationName.moved || $0.notification == AXNotificationName.resized
+        }
+        if isGeometryOnly, let current = activeDialog {
+            if let updatedFrame = environment.readActiveDialogFrame(for: current, axElement: activeDialogAXElement),
+               updatedFrame.width >= DialogDetector.minimumDialogSize.width,
+               updatedFrame.height >= DialogDetector.minimumDialogSize.height {
+                if Self.framesSignificantlyDiffer(current.frame, updatedFrame, threshold: frameChangeThreshold) {
+                    let updated = OpenSaveDialogInfo(
+                        pid: current.pid,
+                        hostAppPID: current.hostAppPID,
+                        appBundleID: current.appBundleID,
+                        appName: current.appName,
+                        dialogKind: current.dialogKind,
+                        frame: updatedFrame,
+                        windowNumber: current.windowNumber,
+                        title: current.title,
+                        isSheet: current.isSheet,
+                        isPowerboxPanel: current.isPowerboxPanel
+                    )
+                    activeDialog = updated
+                    delegate?.dialogTracker(self, dialogDidMoveOrResize: updated)
+                }
+                return
+            }
+            // Element invalid or environment has no fast geometry reader -> fall back to full cycle.
+        }
+
+        // 2. Prioritize `AXSheetCreated` / `AXWindowCreated` element when present in the coalesced batch
+        //    so newly appearing panels/sheets are inspected directly before `kAXFocusedWindow` updates.
+        let preferredCreationEvent = events.last(where: {
+            $0.notification == AXNotificationName.sheetCreated || $0.notification == AXNotificationName.windowCreated
+        })
+        let triggerEvent = preferredCreationEvent ?? events.last!
+
+        environment.invalidateIdleInspectionCache()
+        performInspectionCycle(
+            isIdleSafetyTick: false,
+            triggerNotification: triggerEvent.notification,
+            candidateElement: preferredCreationEvent?.element ?? triggerEvent.element
+        )
     }
 
     private func scheduleCoalescedRefresh() {
@@ -1063,6 +1682,119 @@ public final class DialogMonitor: DialogTracking {
                 self.performInspectionCycle(isIdleSafetyTick: false)
             }
         }
+    }
+
+    // MARK: - Bounded Exponential Retry Bursts
+
+    private func scheduleTransientRetry(
+        pid: pid_t,
+        candidateElement: AXUIElement?,
+        triggerNotification: String?
+    ) {
+        guard isRunning, activeDialog == nil, !transientRetryDelays.isEmpty else { return }
+
+        if transientRetryTargetPID != pid {
+            cancelTransientRetry()
+            transientRetryTargetPID = pid
+        }
+        if let candidateElement {
+            transientRetryCandidateElement = candidateElement
+        }
+        if let triggerNotification {
+            transientRetryTriggerNotification = triggerNotification
+        }
+
+        // Keep an already-scheduled earlier retry firing instead of pushing it out.
+        guard resources.transientRetryWorkItem == nil else { return }
+
+        guard transientRetryAttempt < transientRetryDelays.count else {
+            cancelTransientRetry()
+            return
+        }
+
+        let delay = transientRetryDelays[transientRetryAttempt]
+        transientRetryAttempt += 1
+
+        let workItem = DispatchWorkItem { [weak self] in
+            autoreleasepool {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.resources.transientRetryWorkItem = nil
+                    guard self.isRunning,
+                          self.activeDialog == nil,
+                          self.transientRetryTargetPID == pid else {
+                        self.cancelTransientRetry()
+                        return
+                    }
+                    guard self.environment.frontmostApplication()?.pid == pid else {
+                        self.cancelTransientRetry()
+                        return
+                    }
+                    let retryTrigger = self.transientRetryTriggerNotification
+                    let retryCandidate = self.transientRetryCandidateElement
+                    self.environment.invalidateIdleInspectionCache()
+                    self.performInspectionCycle(
+                        isIdleSafetyTick: false,
+                        triggerNotification: retryTrigger,
+                        candidateElement: retryCandidate
+                    )
+                }
+            }
+        }
+        resources.transientRetryWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    private func cancelTransientRetry() {
+        resources.transientRetryWorkItem?.cancel()
+        resources.transientRetryWorkItem = nil
+        transientRetryAttempt = 0
+        transientRetryTargetPID = nil
+        transientRetryCandidateElement = nil
+        transientRetryTriggerNotification = nil
+    }
+
+    private func scheduleObserverRetry(for pid: pid_t) {
+        guard isRunning, !observerRetryDelays.isEmpty else { return }
+
+        if observerRetryTargetPID != pid {
+            cancelObserverRetry()
+            observerRetryTargetPID = pid
+        }
+        guard resources.observerRetryWorkItem == nil else { return }
+        guard observerRetryAttempt < observerRetryDelays.count else { return }
+
+        let delay = observerRetryDelays[observerRetryAttempt]
+        observerRetryAttempt += 1
+
+        let workItem = DispatchWorkItem { [weak self] in
+            autoreleasepool {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.resources.observerRetryWorkItem = nil
+                    guard self.isRunning,
+                          self.environment.isAccessibilityTrusted,
+                          self.lastForeignApp?.pid == pid else {
+                        self.cancelObserverRetry()
+                        return
+                    }
+                    self.syncAXObserversIfNeeded(force: true)
+                    if self.hasSyncedAXObservers && self.lastSyncedForeignPID == pid {
+                        self.environment.invalidateIdleInspectionCache()
+                        self.performInspectionCycle(isIdleSafetyTick: false)
+                    }
+                }
+            }
+        }
+        resources.observerRetryWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    private func cancelObserverRetry() {
+        resources.observerRetryWorkItem?.cancel()
+        resources.observerRetryWorkItem = nil
+        observerRetryAttempt = 0
+        observerRetryTargetPID = nil
     }
 
     private func schedulePollTimer(interval: TimeInterval) {
@@ -1089,6 +1821,18 @@ public final class DialogMonitor: DialogTracking {
         let desiredDialogElement = activeDialogAXElement
         let desiredDialogIsSheet = activeDialog?.isSheet ?? false
 
+        if desiredForeignPID != observerRetryTargetPID {
+            cancelObserverRetry()
+        }
+
+        // If a bounded observer retry is already in-flight for this PID, wait for its scheduled backoff
+        // unless `force == true` (which is how the retry timer itself triggers re-registration).
+        if !force,
+           resources.observerRetryWorkItem != nil,
+           observerRetryTargetPID == desiredForeignPID {
+            return
+        }
+
         let sameElement: Bool = {
             switch (lastSyncedDialogElement, desiredDialogElement) {
             case (nil, nil):
@@ -1108,21 +1852,30 @@ public final class DialogMonitor: DialogTracking {
             return
         }
 
-        hasSyncedAXObservers = true
-        lastSyncedForeignPID = desiredForeignPID
-        lastSyncedDialogElement = desiredDialogElement
-        lastSyncedDialogIsSheet = desiredDialogIsSheet
-
-        environment.updateAXObservers(
+        let succeeded = environment.updateAXObserversWithEvents(
             foreignPID: desiredForeignPID,
             dialogElement: desiredDialogElement,
             dialogIsSheet: desiredDialogIsSheet,
-            onEvent: { [weak self] in
-                guard let self else { return }
-                self.environment.invalidateIdleInspectionCache()
-                self.scheduleCoalescedRefresh()
+            onEvents: { [weak self] events in
+                self?.handleAXNotificationEvents(events)
             }
         )
+
+        if desiredForeignPID == nil || succeeded {
+            cancelObserverRetry()
+            hasSyncedAXObservers = true
+            lastSyncedForeignPID = desiredForeignPID
+            lastSyncedDialogElement = desiredDialogElement
+            lastSyncedDialogIsSheet = desiredDialogIsSheet
+        } else {
+            hasSyncedAXObservers = false
+            lastSyncedForeignPID = nil
+            lastSyncedDialogElement = nil
+            lastSyncedDialogIsSheet = false
+            if let desiredForeignPID {
+                scheduleObserverRetry(for: desiredForeignPID)
+            }
+        }
     }
 
     private func activeDialogHostPID() -> pid_t? {
@@ -1132,7 +1885,17 @@ public final class DialogMonitor: DialogTracking {
 
     // MARK: - Core Inspection Pipeline
 
-    private func performInspectionCycle(isIdleSafetyTick: Bool) {
+    private enum ResolutionOutcome {
+        case matched(info: OpenSaveDialogInfo, axElement: AXUIElement?)
+        case transientCandidate(pid: pid_t)
+        case none
+    }
+
+    private func performInspectionCycle(
+        isIdleSafetyTick: Bool,
+        triggerNotification: String? = nil,
+        candidateElement: AXUIElement? = nil
+    ) {
         guard isRunning else { return }
 
         // Prevent synchronous re-entry if `dialogDidAppear` / `dialogDidDisappear` triggers
@@ -1147,12 +1910,15 @@ public final class DialogMonitor: DialogTracking {
         autoreleasepool {
             // Screen-lock guard (verified on macOS 27.2.1: foreign AXWindows redact to AXApplication stubs while locked).
             if environment.isScreenLocked() {
+                cancelTransientRetry()
                 return
             }
 
             guard environment.isAccessibilityTrusted else {
                 // Skip foreign AX queries and AX observers when untrusted, while STILL detecting FOS's own
                 // active in-process Test Open/Save panels (ONLY when FOS is frontmost & active!).
+                cancelTransientRetry()
+                cancelObserverRetry()
                 if hasSyncedAXObservers {
                     environment.stopAXObservers()
                     hasSyncedAXObservers = false
@@ -1180,8 +1946,29 @@ public final class DialogMonitor: DialogTracking {
                 return
             }
 
-            let detection = resolveCurrentDialog(isIdleSafetyTick: isIdleSafetyTick)
-            applyDetectionResult(info: detection?.info, axElement: detection?.axElement)
+            let resolution = resolveCurrentDialog(
+                isIdleSafetyTick: isIdleSafetyTick,
+                triggerNotification: triggerNotification,
+                candidateElement: candidateElement
+            )
+
+            switch resolution {
+            case .matched(let info, let axElement):
+                cancelTransientRetry()
+                applyDetectionResult(info: info, axElement: axElement)
+
+            case .transientCandidate(let pid):
+                applyDetectionResult(info: nil, axElement: nil)
+                scheduleTransientRetry(
+                    pid: pid,
+                    candidateElement: candidateElement,
+                    triggerNotification: triggerNotification
+                )
+
+            case .none:
+                cancelTransientRetry()
+                applyDetectionResult(info: nil, axElement: nil)
+            }
 
             let desiredInterval = activeDialog == nil ? idlePollInterval : activePollInterval
             schedulePollTimer(interval: desiredInterval)
@@ -1193,8 +1980,10 @@ public final class DialogMonitor: DialogTracking {
     /// immediately whenever an Open/Save dialog loses focus, hides, minimizes, moves to another Space,
     /// or is buried behind another window.
     private func resolveCurrentDialog(
-        isIdleSafetyTick: Bool
-    ) -> (info: OpenSaveDialogInfo, axElement: AXUIElement?)? {
+        isIdleSafetyTick: Bool,
+        triggerNotification: String?,
+        candidateElement: AXUIElement?
+    ) -> ResolutionOutcome {
         let ownPID = environment.ownPID
         let floatingHelperPID = environment.floatingBarHelperPID
         let statusMenuPID = environment.statusMenuHelperPID
@@ -1208,15 +1997,17 @@ public final class DialogMonitor: DialogTracking {
                hostPID != floatingHelperPID,
                let liveForeign = environment.applicationInfo(for: hostPID),
                !liveForeign.isHidden,
-               let foreignMatch = environment.detectDialog(
+               case .matched(let info, let axElement) = environment.probeDialog(
                    in: liveForeign,
                    allowBackgroundWindowFallback: true,
-                   isIdleSafetyTick: false
+                   isIdleSafetyTick: false,
+                   triggerNotification: nil,
+                   candidateElement: nil
                ),
-               environment.isDialogWindowOnScreen(foreignMatch.info) {
-                return foreignMatch
+               environment.isDialogWindowOnScreen(info) {
+                return .matched(info: info, axElement: axElement)
             }
-            return nil
+            return .none
         }
 
         // Case 1: FOS itself (`ownPID`) or its floating-bar UI helper (`floatingHelperPID`) is frontmost.
@@ -1230,28 +2021,30 @@ public final class DialogMonitor: DialogTracking {
                environment.isOwnApplicationActive,
                !environment.isOwnNonDialogWindowFocused,
                let ownAppKitDialog = environment.detectOwnAppKitDialog() {
-                return (ownAppKitDialog, nil)
+                return .matched(info: ownAppKitDialog, axElement: nil)
             }
 
             // 1b. If FOS or its floating-bar helper is frontmost WITHOUT an active own Test dialog:
             //     Keep tracking an already-active foreign host dialog ONLY while `FOSFloatingBarPanel`
             //     itself holds key focus (user clicked into FOS search box or used activation hotkey),
             //     AND the foreign host app is still running, NOT hidden, and its dialog is visibly on-screen!
-            //     In ALL other cases (e.g. user opened `FOSPreferencesWindow`), return nil so FOS hides!
+            //     In ALL other cases (e.g. user opened `FOSPreferencesWindow`), return `.none` so FOS hides!
             if environment.isOwnFloatingBarFocused,
                let foreignPID = activeDialogHostPID(),
                foreignPID != ownPID,
                foreignPID != floatingHelperPID,
                let liveForeign = environment.applicationInfo(for: foreignPID),
                !liveForeign.isHidden,
-               let foreignMatch = environment.detectDialog(
+               case .matched(let info, let axElement) = environment.probeDialog(
                    in: liveForeign,
                    allowBackgroundWindowFallback: true,
-                   isIdleSafetyTick: false
+                   isIdleSafetyTick: false,
+                   triggerNotification: nil,
+                   candidateElement: nil
                ),
-               environment.isDialogWindowOnScreen(foreignMatch.info) {
+               environment.isDialogWindowOnScreen(info) {
                 lastForeignApp = liveForeign
-                return foreignMatch
+                return .matched(info: info, axElement: axElement)
             }
 
             // 1c. Fallback for own-process dialogs when `detectOwnAppKitDialog()` returned nil
@@ -1263,21 +2056,23 @@ public final class DialogMonitor: DialogTracking {
                !(environment.isOwnFloatingBarFocused && activeDialogHostPID().map { $0 != ownPID } == true),
                let ownSnapshot = frontmost ?? environment.applicationInfo(for: ownPID),
                !ownSnapshot.isHidden,
-               let ownMatch = environment.detectDialog(
+               case .matched(let info, let axElement) = environment.probeDialog(
                    in: ownSnapshot,
                    allowBackgroundWindowFallback: false,
-                   isIdleSafetyTick: isIdleSafetyTick
+                   isIdleSafetyTick: isIdleSafetyTick,
+                   triggerNotification: nil,
+                   candidateElement: nil
                ) {
-                return ownMatch
+                return .matched(info: info, axElement: axElement)
             }
 
-            return nil
+            return .none
         }
 
         // Case 2: A foreign application is frontmost (`frontmost.pid != ownPID`).
         // Never fall back to FOS's own hidden/backgrounded Test panel when another app is frontmost!
         guard let frontmost, !frontmost.isHidden else {
-            return nil
+            return .none
         }
 
         lastForeignApp = frontmost
@@ -1289,20 +2084,37 @@ public final class DialogMonitor: DialogTracking {
         let allowFloatingBarFallback = environment.isOwnFloatingBarFocused
             && activeDialogHostPID() == frontmost.pid
 
-        guard let match = environment.detectDialog(
+        let probeOutcome = environment.probeDialog(
             in: frontmost,
             allowBackgroundWindowFallback: allowFloatingBarFallback,
-            isIdleSafetyTick: isIdleSafetyTick && !allowFloatingBarFallback
-        ) else {
-            return nil
-        }
+            isIdleSafetyTick: isIdleSafetyTick && !allowFloatingBarFallback,
+            triggerNotification: triggerNotification,
+            candidateElement: candidateElement
+        )
 
-        // Verify the dialog window is on the current active Space and not completely occluded.
-        guard environment.isDialogWindowOnScreen(match.info) else {
-            return nil
-        }
+        switch probeOutcome {
+        case .matched(let info, let axElement):
+            // Verify the dialog window is on the current active Space and not completely occluded.
+            if environment.isDialogWindowOnScreen(info) {
+                return .matched(info: info, axElement: axElement)
+            }
+            // If no dialog is active yet and a fresh non-idle probe just found a valid dialog that
+            // WindowServer hasn't mapped onto `.optionOnScreenOnly` yet, trigger the bounded fast-retry
+            // burst (`8->16->32->64->128ms`) instead of waiting for the 2.0s idle safety-net timer!
+            if activeDialog == nil && !isIdleSafetyTick {
+                return .transientCandidate(pid: frontmost.pid)
+            }
+            return .none
 
-        return match
+        case .transientCandidate:
+            if activeDialog == nil && !isIdleSafetyTick {
+                return .transientCandidate(pid: frontmost.pid)
+            }
+            return .none
+
+        case .none:
+            return .none
+        }
     }
 
     private func applyDetectionResult(info newInfo: OpenSaveDialogInfo?, axElement: AXUIElement?) {

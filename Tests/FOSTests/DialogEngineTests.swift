@@ -1409,6 +1409,508 @@ final class DialogEngineTests: XCTestCase {
         XCTAssertNil(monitor.currentPollInterval)
     }
 
+    // MARK: - Sub-5ms Detection Optimizations: AXStandardWindow BFS Skip, Non-Poisoning Cache, Retries & Geometry Fast Path
+
+    func testAXStandardWindowSkipsStructuralBFSAndExplicitPanelFastPathSkipsChildrenAndSheets() {
+        let detector = DialogDetector()
+
+        // 1. Ordinary AXStandardWindow whose deep subtree happens to contain save controls + OK/Cancel:
+        //    MUST skip structural BFS completely (0 children walked when scanChildrenForSheets == false,
+        //    and NEVER descends into grandchildren even with default scanChildrenForSheets == true).
+        let grandChild = CountingAXNode(role: "AXTextField", identifier: "saveAsNameTextField")
+        let innerGroup = CountingAXNode(role: "AXGroup", children: [
+            grandChild,
+            CountingAXNode(role: "AXButton", identifier: "OKButton"),
+            CountingAXNode(role: "AXButton", identifier: "CancelButton")
+        ])
+        let standardWindow = CountingAXNode(
+            role: "AXWindow",
+            subrole: "AXStandardWindow",
+            title: "Main Browser Window",
+            axFrame: CGRect(x: 50, y: 50, width: 1200, height: 800),
+            pid: 7100,
+            children: [innerGroup]
+        )
+
+        XCTAssertNil(
+            detector.classifyWindow(
+                standardWindow,
+                appBundleID: "com.google.Chrome",
+                probePowerbox: false,
+                scanChildrenForSheets: false
+            )
+        )
+        XCTAssertEqual(standardWindow.childrenCalls, 0, "AXStandardWindow fast path must never walk AXChildren")
+        XCTAssertEqual(innerGroup.childrenCalls, 0, "AXStandardWindow must never enter runStructuralBFS")
+
+        // Even with default scanChildrenForSheets == true, BFS must NOT descend into innerGroup.
+        XCTAssertNil(detector.classifyWindow(standardWindow, appBundleID: "com.google.Chrome"))
+        XCTAssertEqual(innerGroup.childrenCalls, 0, "AXStandardWindow must never descend into structural BFS")
+
+        // 2. Explicit `open-panel` with `probePowerbox: false`:
+        //    Matches in O(1) BEFORE checking AXSheets or AXChildren (0 ViewBridge child IPCs!).
+        let powerboxChild = CountingAXNode(role: "AXRemoteView", pid: 7777)
+        let openPanel = CountingAXNode(
+            role: "AXWindow",
+            subrole: "AXDialog",
+            identifier: "open-panel",
+            title: "打开",
+            axFrame: CGRect(x: 120, y: 140, width: 780, height: 500),
+            pid: 7100,
+            children: [powerboxChild]
+        )
+
+        let fastMatch = detector.classifyWindow(
+            openPanel,
+            appBundleID: "com.apple.TextEdit",
+            probePowerbox: false,
+            scanChildrenForSheets: false
+        )
+        XCTAssertEqual(fastMatch?.dialogKind, .open)
+        XCTAssertEqual(fastMatch?.matchedByIdentifier, true)
+        XCTAssertEqual(fastMatch?.visitedNodeCount, 1)
+        XCTAssertEqual(openPanel.sheetsCalls, 0, "Explicit open-panel must match before querying AXSheets")
+        XCTAssertEqual(openPanel.childrenCalls, 0, "Explicit open-panel with probePowerbox=false must not walk AXChildren")
+        XCTAssertEqual(powerboxChild.roleCalls, 0, "Must never cross into Powerbox child nodes on fast path")
+
+        // 3. Direct candidate classification with powerboxResolver derives isPowerboxPanel without AX child walks.
+        let direct = detector.classifyDirectCandidate(
+            openPanel,
+            appPID: 7100,
+            appBundleID: "com.apple.TextEdit",
+            appName: "TextEdit",
+            primaryScreenHeight: 1000,
+            windowNumberResolver: { _, _ in 909 },
+            powerboxResolver: { _, _ in true },
+            probePowerbox: false,
+            scanChildrenForSheets: false
+        )
+        XCTAssertEqual(direct?.info.dialogKind, .open)
+        XCTAssertEqual(direct?.info.windowNumber, 909)
+        XCTAssertEqual(direct?.info.isPowerboxPanel, true)
+        XCTAssertEqual(direct?.info.hostAppPID, 7100)
+        XCTAssertEqual(openPanel.childrenCalls, 0)
+    }
+
+    func testIdleNegativeCacheNonPoisoningRules() {
+        let detector = DialogDetector()
+        let normalFrame = CGRect(x: 100, y: 100, width: 900, height: 600)
+
+        // Settled normal AXStandardWindow with valid size, no sheets, no AX error -> SAFE to cache.
+        let settledStandard = AXNodeSnapshot(
+            role: "AXWindow",
+            subrole: "AXStandardWindow",
+            title: "Document.txt",
+            axFrame: normalFrame,
+            pid: 7200
+        )
+        XCTAssertTrue(detector.isSafeForIdleNegativeCache(settledStandard, axError: .success))
+
+        // Must NEVER cache on AX errors / timeouts.
+        XCTAssertFalse(detector.isSafeForIdleNegativeCache(settledStandard, axError: .cannotComplete))
+        XCTAssertFalse(detector.isSafeForIdleNegativeCache(settledStandard, axError: .apiDisabled))
+
+        // Must NEVER cache explicit open-panel / save-panel (e.g. transiently small during launch).
+        let tinyOpenPanel = AXNodeSnapshot(
+            role: "AXWindow",
+            subrole: "AXDialog",
+            identifier: "open-panel",
+            axFrame: CGRect(x: 100, y: 100, width: 40, height: 20),
+            pid: 7200
+        )
+        XCTAssertFalse(detector.isSafeForIdleNegativeCache(tinyOpenPanel))
+        XCTAssertTrue(detector.isTransientDialogCandidate(tinyOpenPanel))
+
+        let nilFrameSavePanel = AXNodeSnapshot(
+            role: "AXWindow",
+            identifier: "save-panel",
+            axFrame: nil,
+            pid: 7200
+        )
+        XCTAssertFalse(detector.isSafeForIdleNegativeCache(nilFrameSavePanel))
+        XCTAssertTrue(detector.isTransientDialogCandidate(nilFrameSavePanel))
+
+        // Must NEVER cache AXSheet, AXDialog, AXSystemDialog, or modal windows.
+        let animatingSheet = AXNodeSnapshot(
+            role: "AXSheet",
+            subrole: "AXSheet",
+            axFrame: CGRect(x: 100, y: 100, width: 600, height: 60),
+            pid: 7200
+        )
+        XCTAssertFalse(detector.isSafeForIdleNegativeCache(animatingSheet))
+        XCTAssertTrue(detector.isTransientDialogCandidate(animatingSheet))
+
+        let modalDialog = AXNodeSnapshot(
+            role: "AXWindow",
+            subrole: "AXDialog",
+            isModal: true,
+            axFrame: normalFrame,
+            pid: 7200
+        )
+        XCTAssertFalse(detector.isSafeForIdleNegativeCache(modalDialog))
+
+        // Must NEVER cache nil/small-frame windows, windows with attached sheets, pass-through overlays, or redacted stubs.
+        let smallWindow = AXNodeSnapshot(
+            role: "AXWindow",
+            subrole: "AXStandardWindow",
+            axFrame: CGRect(x: 0, y: 0, width: 100, height: 80),
+            pid: 7200
+        )
+        XCTAssertFalse(detector.isSafeForIdleNegativeCache(smallWindow))
+
+        let windowWithAnimatingSheet = AXNodeSnapshot(
+            role: "AXWindow",
+            subrole: "AXStandardWindow",
+            axFrame: normalFrame,
+            pid: 7200,
+            sheets: [animatingSheet]
+        )
+        XCTAssertFalse(detector.isSafeForIdleNegativeCache(windowWithAnimatingSheet))
+        XCTAssertTrue(detector.isTransientDialogCandidate(windowWithAnimatingSheet))
+
+        let redactedStub = AXNodeSnapshot(
+            role: "AXApplication",
+            axFrame: normalFrame,
+            pid: 7200
+        )
+        XCTAssertFalse(detector.isSafeForIdleNegativeCache(redactedStub))
+    }
+
+    @MainActor
+    func testDialogMonitorFastRetryBurstCatchesEarlyWindowAndSheetCreationWithout2SecondCliff() {
+        let env = MockDialogMonitoringEnvironment(ownPID: 9999)
+        let textEdit = RunningAppSnapshot(pid: 7300, bundleIdentifier: "com.apple.TextEdit", localizedName: "TextEdit")
+        let safari = RunningAppSnapshot(pid: 7301, bundleIdentifier: "com.apple.Safari", localizedName: "Safari")
+        env.registerApp(textEdit)
+        env.registerApp(safari)
+        env.frontmostApp = textEdit
+
+        let openDialog = OpenSaveDialogInfo(
+            pid: 7300,
+            hostAppPID: 7300,
+            appBundleID: "com.apple.TextEdit",
+            appName: "TextEdit",
+            dialogKind: .open,
+            frame: CGRect(x: 140, y: 260, width: 760, height: 480),
+            windowNumber: 7301,
+            title: "打开",
+            isPowerboxPanel: true
+        )
+
+        // Use a long 2.0s idlePollInterval so the test proves detection came from the fast-retry burst!
+        let monitor = DialogMonitor(
+            environment: env,
+            idlePollInterval: 2.0,
+            activePollInterval: 0.12,
+            transientRetryDelays: [0.008, 0.016, 0.032, 0.064, 0.128]
+        )
+        let delegate = RecordingDialogTrackingDelegate()
+        monitor.delegate = delegate
+
+        monitor.start()
+        XCTAssertNil(monitor.activeDialog)
+
+        // Scenario A: Early `AXSheetCreated` returns `.transientCandidate` twice (animating < 180x120),
+        // then matches on the 2nd fast retry (~24ms, NOT 2,000ms!).
+        env.probeOutcomesByPID[7300] = [
+            .transientCandidate,
+            .transientCandidate,
+            .matched(info: openDialog, axElement: nil)
+        ]
+        env.simulateAXNotificationEvents([
+            DialogAXNotificationEvent(pid: 7300, notification: AXNotificationName.sheetCreated, element: nil)
+        ])
+        XCTAssertEqual(env.lastTriggerNotification, AXNotificationName.sheetCreated)
+        XCTAssertNil(monitor.activeDialog)
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        XCTAssertEqual(monitor.activeDialog, openDialog)
+        XCTAssertEqual(delegate.appeared, [openDialog])
+
+        // Scenario B: Valid dialog detected on `AXWindowCreated`, but `isDialogWindowOnScreen` returns
+        // `false` initially (WindowServer hasn't mapped it yet), then `true` on retry #1 (~8ms)!
+        env.dialogsByPID[7300] = nil
+        env.simulateAXNotificationEvents([
+            DialogAXNotificationEvent(pid: 7300, notification: AXNotificationName.uiElementDestroyed, element: nil)
+        ])
+        XCTAssertNil(monitor.activeDialog)
+
+        env.dialogsByPID[7300] = openDialog
+        env.onScreenResults = [false, true]
+        env.simulateAXNotificationEvents([
+            DialogAXNotificationEvent(pid: 7300, notification: AXNotificationName.windowCreated, element: nil)
+        ])
+        XCTAssertNil(monitor.activeDialog, "Not yet on screen at t=0")
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(monitor.activeDialog, openDialog, "Fast retry burst must catch WindowServer mapping in ~8ms")
+        XCTAssertEqual(delegate.appeared.count, 2)
+
+        // Scenario C: Fast retry burst auto-cancels immediately on app switch (zero stray probes for old app).
+        env.dialogsByPID[7300] = nil
+        env.simulateAXNotificationEvents([
+            DialogAXNotificationEvent(pid: 7300, notification: AXNotificationName.uiElementDestroyed, element: nil)
+        ])
+        XCTAssertNil(monitor.activeDialog)
+
+        env.probeOutcomesByPID[7300] = [.transientCandidate, .transientCandidate, .transientCandidate]
+        env.simulateAXNotificationEvents([
+            DialogAXNotificationEvent(pid: 7300, notification: AXNotificationName.windowCreated, element: nil)
+        ])
+        let callsBeforeSwitch = env.detectDialogCallCount
+        env.frontmostApp = safari
+        env.simulateAppActivation(safari)
+        let callsRightAfterSwitch = env.detectDialogCallCount
+        XCTAssertEqual(callsRightAfterSwitch, callsBeforeSwitch + 1)
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        XCTAssertEqual(env.detectDialogCallCount, callsRightAfterSwitch, "Transient retry must cancel on app switch")
+
+        monitor.stop()
+    }
+
+    @MainActor
+    func testDialogMonitorRetriesFailedAXObserverRegistrationWithBackoff() {
+        let env = MockDialogMonitoringEnvironment(ownPID: 9999)
+        let preview = RunningAppSnapshot(pid: 7400, bundleIdentifier: "com.apple.Preview", localizedName: "Preview")
+        env.registerApp(preview)
+        env.frontmostApp = preview
+
+        let previewDialog = OpenSaveDialogInfo(
+            pid: 7400,
+            hostAppPID: 7400,
+            appBundleID: "com.apple.Preview",
+            appName: "Preview",
+            dialogKind: .open,
+            frame: CGRect(x: 180, y: 240, width: 760, height: 480),
+            windowNumber: 7401,
+            title: "打开"
+        )
+
+        // First two registration attempts fail (simulating a cold-launching app), 3rd succeeds.
+        env.observerRegistrationResults = [false, false, true]
+
+        let monitor = DialogMonitor(
+            environment: env,
+            idlePollInterval: 2.0,
+            activePollInterval: 0.12,
+            observerRetryDelays: [0.015, 0.025, 0.040]
+        )
+        let delegate = RecordingDialogTrackingDelegate()
+        monitor.delegate = delegate
+
+        monitor.start()
+        XCTAssertEqual(env.updateAXObserversCallCount, 1, "Initial registration attempt failed and scheduled backoff")
+
+        // Dialog appears while observer was not yet attached; once retry succeeds it should inspect and detect it!
+        env.dialogsByPID[7400] = previewDialog
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        XCTAssertGreaterThanOrEqual(env.updateAXObserversCallCount, 3, "Failed observer registration must retry until succeeding")
+        XCTAssertEqual(monitor.activeDialog, previewDialog, "Successful observer retry must trigger immediate inspection")
+        XCTAssertEqual(delegate.appeared, [previewDialog])
+
+        monitor.stop()
+    }
+
+    @MainActor
+    func testDialogMonitorGeometryOnlyFastPathOnAXMovedAndAXResizedSkipsFullDetectionAndWindowList() {
+        let env = MockDialogMonitoringEnvironment(ownPID: 9999)
+        let textEdit = RunningAppSnapshot(pid: 7500, bundleIdentifier: "com.apple.TextEdit", localizedName: "TextEdit")
+        env.registerApp(textEdit)
+        env.frontmostApp = textEdit
+
+        let initialDialog = OpenSaveDialogInfo(
+            pid: 7500,
+            hostAppPID: 7500,
+            appBundleID: "com.apple.TextEdit",
+            appName: "TextEdit",
+            dialogKind: .save,
+            frame: CGRect(x: 100, y: 300, width: 720, height: 460),
+            windowNumber: 7501,
+            title: "存储",
+            isSheet: false,
+            isPowerboxPanel: true
+        )
+        env.dialogsByPID[7500] = initialDialog
+
+        let monitor = DialogMonitor(environment: env, idlePollInterval: 2.0, activePollInterval: 0.5)
+        let delegate = RecordingDialogTrackingDelegate()
+        monitor.delegate = delegate
+
+        monitor.start()
+        XCTAssertEqual(monitor.activeDialog, initialDialog)
+
+        let detectCallsBeforeDrag = env.detectDialogCallCount
+        let onScreenCallsBeforeDrag = env.isDialogWindowOnScreenCallCount
+
+        // 1. Sub-threshold jitter via AXMoved -> uses 1-IPC geometry fast path, emits NO move, 0 detect/CGWindowList calls!
+        env.activeGeometryFrame = CGRect(x: 100.2, y: 300.3, width: 720, height: 460)
+        env.simulateAXNotificationEvents([
+            DialogAXNotificationEvent(pid: 7500, notification: AXNotificationName.moved, element: nil)
+        ])
+        XCTAssertEqual(env.readActiveDialogFrameCallCount, 1)
+        XCTAssertEqual(env.detectDialogCallCount, detectCallsBeforeDrag, "Geometry fast path must skip full detectDialog")
+        XCTAssertEqual(env.isDialogWindowOnScreenCallCount, onScreenCallsBeforeDrag, "Geometry fast path must skip CGWindowList")
+        XCTAssertTrue(delegate.movedOrResized.isEmpty)
+
+        // 2. Real drag + resize via AXMoved/AXResized -> emits dialogDidMoveOrResize with 0 detect/CGWindowList calls!
+        let draggedFrame = CGRect(x: 220, y: 340, width: 760, height: 490)
+        env.activeGeometryFrame = draggedFrame
+        env.simulateAXNotificationEvents([
+            DialogAXNotificationEvent(pid: 7500, notification: AXNotificationName.moved, element: nil),
+            DialogAXNotificationEvent(pid: 7500, notification: AXNotificationName.resized, element: nil)
+        ])
+        XCTAssertEqual(env.readActiveDialogFrameCallCount, 2)
+        XCTAssertEqual(env.detectDialogCallCount, detectCallsBeforeDrag)
+        XCTAssertEqual(env.isDialogWindowOnScreenCallCount, onScreenCallsBeforeDrag)
+        XCTAssertEqual(delegate.movedOrResized.count, 1)
+        XCTAssertEqual(delegate.movedOrResized.first?.frame, draggedFrame)
+        XCTAssertEqual(monitor.activeDialog?.frame, draggedFrame)
+
+        // 3. When geometry read returns nil (dialog destroyed mid-drag), falls back cleanly to full inspection -> disappears!
+        env.activeGeometryFrame = nil
+        env.dialogsByPID[7500] = nil
+        env.simulateAXNotificationEvents([
+            DialogAXNotificationEvent(pid: 7500, notification: AXNotificationName.moved, element: nil)
+        ])
+        XCTAssertGreaterThan(env.detectDialogCallCount, detectCallsBeforeDrag)
+        XCTAssertNil(monitor.activeDialog)
+        XCTAssertEqual(delegate.disappeared.count, 1)
+
+        monitor.stop()
+    }
+
+    @MainActor
+    func testApplicationDeactivatedFastDismissesWithoutDuplicateScanOfIncomingApp() {
+        let env = MockDialogMonitoringEnvironment(ownPID: 9999)
+        let textEdit = RunningAppSnapshot(pid: 7600, bundleIdentifier: "com.apple.TextEdit", localizedName: "TextEdit")
+        let chrome = RunningAppSnapshot(pid: 7601, bundleIdentifier: "com.google.Chrome", localizedName: "Chrome")
+        env.registerApp(textEdit)
+        env.registerApp(chrome)
+        env.frontmostApp = textEdit
+
+        let dialog = OpenSaveDialogInfo(
+            pid: 7600,
+            hostAppPID: 7600,
+            appBundleID: "com.apple.TextEdit",
+            appName: "TextEdit",
+            dialogKind: .open,
+            frame: CGRect(x: 120, y: 240, width: 760, height: 480),
+            windowNumber: 7601
+        )
+        env.dialogsByPID[7600] = dialog
+
+        let monitor = DialogMonitor(environment: env, idlePollInterval: 2.0, activePollInterval: 0.12)
+        let delegate = RecordingDialogTrackingDelegate()
+        monitor.delegate = delegate
+
+        monitor.start()
+        XCTAssertEqual(monitor.activeDialog, dialog)
+        let callsAfterStart = env.detectDialogCallCount
+
+        // macOS delivers didDeactivate(TextEdit) followed immediately by didActivate(Chrome).
+        env.frontmostApp = chrome
+        env.simulateAppDeactivation(textEdit)
+        XCTAssertNil(monitor.activeDialog, "Deactivating dialog host must dismiss immediately in 0ms")
+        XCTAssertEqual(delegate.disappeared, [dialog])
+        XCTAssertEqual(env.detectDialogCallCount, callsAfterStart, "Deactivation must not pre-scan incoming foreign app")
+
+        env.simulateAppActivation(chrome)
+        XCTAssertEqual(env.detectDialogCallCount, callsAfterStart + 1, "Incoming app must be scanned only ONCE")
+
+        monitor.stop()
+    }
+
+    func testRawCFWindowListSnapshotFastPathMatchesVisibilityPowerboxAndLazyPolicyLookup() {
+        let dialogFrame = CGRect(x: 200, y: 150, width: 760, height: 480)
+        let ownPID: pid_t = 9999
+        let hostPID: pid_t = 5000
+
+        func makeCFWin(
+            number: UInt32,
+            pid: pid_t,
+            bounds: CGRect,
+            layer: Int = 0,
+            alpha: Double = 1.0,
+            ownerName: String = "App"
+        ) -> NSDictionary {
+            [
+                kCGWindowNumber as String: NSNumber(value: number),
+                kCGWindowOwnerPID as String: NSNumber(value: pid),
+                kCGWindowBounds as String: bounds.dictionaryRepresentation,
+                kCGWindowLayer as String: NSNumber(value: layer),
+                kCGWindowAlpha as String: NSNumber(value: alpha),
+                kCGWindowOwnerName as String: ownerName
+            ] as NSDictionary
+        }
+
+        let dialogWin = makeCFWin(number: 501, pid: hostPID, bounds: dialogFrame, layer: 0, ownerName: "TextEdit")
+        let powerboxWin = makeCFWin(number: 502, pid: 7777, bounds: dialogFrame, layer: 0, ownerName: "openAndSavePanelService (TextEdit)")
+        let overlayDaemonWin = makeCFWin(number: 503, pid: 8888, bounds: CGRect(x: 0, y: 0, width: 1728, height: 1117), layer: 0, ownerName: "OverlayDaemon")
+        let occludingRegularWin = makeCFWin(number: 504, pid: 6666, bounds: CGRect(x: 100, y: 100, width: 1000, height: 700), layer: 0, ownerName: "Safari")
+
+        let visibleSnapshot = AccessibilityHelper.RawWindowListSnapshot(
+            array: [powerboxWin, dialogWin] as CFArray
+        )
+        XCTAssertEqual(
+            AccessibilityHelper.matchWindowNumber(in: visibleSnapshot, ownerPID: hostPID, axFrame: dialogFrame),
+            501
+        )
+        XCTAssertTrue(
+            AccessibilityHelper.hasOverlappingPowerboxWindow(in: visibleSnapshot, axFrame: dialogFrame)
+        )
+
+        var policyLookups = 0
+        XCTAssertTrue(
+            AccessibilityHelper.isWindowVisibleOnScreen(
+                in: visibleSnapshot,
+                windowNumber: 501,
+                ownerPID: hostPID,
+                hostAppPID: hostPID,
+                axFrame: dialogFrame,
+                ownPID: ownPID,
+                isInactiveNonRegularPID: { _ in
+                    policyLookups += 1
+                    return false
+                }
+            )
+        )
+        XCTAssertEqual(policyLookups, 0, "Policy closure must not be called when only Powerbox surface is in front")
+
+        // Inactive non-regular overlay daemon covering full screen does NOT occlude dialog.
+        let overlaySnapshot = AccessibilityHelper.RawWindowListSnapshot(
+            array: [overlayDaemonWin, dialogWin] as CFArray
+        )
+        XCTAssertTrue(
+            AccessibilityHelper.isWindowVisibleOnScreen(
+                in: overlaySnapshot,
+                windowNumber: 501,
+                ownerPID: hostPID,
+                hostAppPID: hostPID,
+                axFrame: dialogFrame,
+                ownPID: ownPID,
+                isInactiveNonRegularPID: { $0 == 8888 }
+            )
+        )
+
+        // Regular opaque window in front DOES occlude dialog.
+        let occludedSnapshot = AccessibilityHelper.RawWindowListSnapshot(
+            array: [occludingRegularWin, dialogWin] as CFArray
+        )
+        XCTAssertFalse(
+            AccessibilityHelper.isWindowVisibleOnScreen(
+                in: occludedSnapshot,
+                windowNumber: 501,
+                ownerPID: hostPID,
+                hostAppPID: hostPID,
+                axFrame: dialogFrame,
+                ownPID: ownPID,
+                isInactiveNonRegularPID: { _ in false }
+            )
+        )
+    }
+
     @MainActor
     func testFloatingBarPanelWindowLevelAndSpaceBehavior() {
         _ = NSApplication.shared
@@ -1915,19 +2417,27 @@ private final class MockDialogMonitoringEnvironment: DialogMonitoringEnvironment
     var isOwnNonDialogWindowFocused: Bool = false
     var screenLocked: Bool = false
     var dialogWindowOnScreen: Bool = true
+    var onScreenResults: [Bool] = []
     var frontmostApp: RunningAppSnapshot?
     var registeredApps: [pid_t: RunningAppSnapshot] = [:]
     var dialogsByPID: [pid_t: OpenSaveDialogInfo] = [:]
+    var probeOutcomesByPID: [pid_t: [DialogDetectionOutcome]] = [:]
+    var observerRegistrationResults: [Bool] = []
+    var activeGeometryFrame: CGRect?
     var ownAppKitDialog: OpenSaveDialogInfo?
     var detectDialogCallCount: Int = 0
     var idleSafetyTickCount: Int = 0
+    var isDialogWindowOnScreenCallCount: Int = 0
+    var readActiveDialogFrameCallCount: Int = 0
     var lastAllowBackgroundWindowFallback: Bool?
+    var lastTriggerNotification: String?
     var updateAXObserversCallCount: Int = 0
     var stopAXObserversCallCount: Int = 0
     var invalidateCacheCallCount: Int = 0
 
     private var environmentEventCallback: (@MainActor (DialogEnvironmentEvent) -> Void)?
     private var axEventCallback: (@MainActor () -> Void)?
+    private var axNotificationEventsCallback: (@MainActor ([DialogAXNotificationEvent]) -> Void)?
 
     init(ownPID: pid_t) {
         self.ownPID = ownPID
@@ -1958,13 +2468,50 @@ private final class MockDialogMonitoringEnvironment: DialogMonitoringEnvironment
         return (dialog, nil)
     }
 
+    func probeDialog(
+        in app: RunningAppSnapshot,
+        allowBackgroundWindowFallback: Bool,
+        isIdleSafetyTick: Bool,
+        triggerNotification: String?,
+        candidateElement: AXUIElement?
+    ) -> DialogDetectionOutcome {
+        lastTriggerNotification = triggerNotification
+        if var scripted = probeOutcomesByPID[app.pid], !scripted.isEmpty {
+            detectDialogCallCount += 1
+            lastAllowBackgroundWindowFallback = allowBackgroundWindowFallback
+            if isIdleSafetyTick {
+                idleSafetyTickCount += 1
+            }
+            let next = scripted.removeFirst()
+            probeOutcomesByPID[app.pid] = scripted
+            return next
+        }
+        if let result = detectDialog(
+            in: app,
+            allowBackgroundWindowFallback: allowBackgroundWindowFallback,
+            isIdleSafetyTick: isIdleSafetyTick
+        ) {
+            return .matched(info: result.info, axElement: result.axElement)
+        }
+        return .none
+    }
+
     func detectOwnAppKitDialog() -> OpenSaveDialogInfo? {
         guard isOwnApplicationActive, !isOwnNonDialogWindowFocused else { return nil }
         return ownAppKitDialog
     }
 
     func isDialogWindowOnScreen(_ dialog: OpenSaveDialogInfo) -> Bool {
-        dialogWindowOnScreen
+        isDialogWindowOnScreenCallCount += 1
+        if !onScreenResults.isEmpty {
+            return onScreenResults.removeFirst()
+        }
+        return dialogWindowOnScreen
+    }
+
+    func readActiveDialogFrame(for dialog: OpenSaveDialogInfo, axElement: AXUIElement?) -> CGRect? {
+        readActiveDialogFrameCallCount += 1
+        return activeGeometryFrame
     }
 
     func invalidateIdleInspectionCache() {
@@ -2017,14 +2564,100 @@ private final class MockDialogMonitoringEnvironment: DialogMonitoringEnvironment
         axEventCallback = onEvent
     }
 
+    @discardableResult
+    func updateAXObserversWithEvents(
+        foreignPID: pid_t?,
+        dialogElement: AXUIElement?,
+        dialogIsSheet: Bool,
+        onEvents: @escaping @MainActor ([DialogAXNotificationEvent]) -> Void
+    ) -> Bool {
+        updateAXObserversCallCount += 1
+        axNotificationEventsCallback = onEvents
+        axEventCallback = {
+            onEvents([DialogAXNotificationEvent(
+                pid: foreignPID ?? 0,
+                notification: AXNotificationName.focusedWindowChanged,
+                element: nil
+            )])
+        }
+        if !observerRegistrationResults.isEmpty {
+            return observerRegistrationResults.removeFirst()
+        }
+        return true
+    }
+
     func simulateAXEvent() {
         axEventCallback?()
+    }
+
+    func simulateAXNotificationEvents(_ events: [DialogAXNotificationEvent]) {
+        axNotificationEventsCallback?(events)
     }
 
     func stopAXObservers() {
         stopAXObserversCallCount += 1
         axEventCallback = nil
+        axNotificationEventsCallback = nil
     }
+}
+
+private final class CountingAXNode: AXInspectableNode {
+    let nodeID = UUID().uuidString
+    private let _role: String?
+    private let _subrole: String?
+    private let _identifier: String?
+    private let _title: String?
+    private let _isMinimized: Bool
+    private let _isModal: Bool
+    private let _axFrame: CGRect?
+    private let _pid: pid_t?
+    private let _sheets: [CountingAXNode]
+    private let _children: [CountingAXNode]
+
+    var roleCalls = 0
+    var sheetsCalls = 0
+    var childrenCalls = 0
+
+    init(
+        role: String? = nil,
+        subrole: String? = nil,
+        identifier: String? = nil,
+        title: String? = nil,
+        isMinimized: Bool = false,
+        isModal: Bool = false,
+        axFrame: CGRect? = nil,
+        pid: pid_t? = nil,
+        sheets: [CountingAXNode] = [],
+        children: [CountingAXNode] = []
+    ) {
+        self._role = role
+        self._subrole = subrole
+        self._identifier = identifier
+        self._title = title
+        self._isMinimized = isMinimized
+        self._isModal = isModal
+        self._axFrame = axFrame
+        self._pid = pid
+        self._sheets = sheets
+        self._children = children
+    }
+
+    var role: String? { roleCalls += 1; return _role }
+    var subrole: String? { _subrole }
+    var identifier: String? { _identifier }
+    var title: String? { _title }
+    var isMinimized: Bool { _isMinimized }
+    var isModal: Bool { _isModal }
+    var axFrame: CGRect? { _axFrame }
+    var pid: pid_t? { _pid }
+
+    func parent() -> CountingAXNode? { nil }
+    func focusedWindow() -> CountingAXNode? { nil }
+    func mainWindow() -> CountingAXNode? { nil }
+    func windows() -> [CountingAXNode] { [] }
+    func sheets() -> [CountingAXNode] { sheetsCalls += 1; return _sheets }
+    func children() -> [CountingAXNode] { childrenCalls += 1; return _children }
+    func isSameNode(as other: CountingAXNode) -> Bool { self === other || nodeID == other.nodeID }
 }
 
 private final class RecordingKeyPoster: KeyEventPosting, @unchecked Sendable {
