@@ -1,6 +1,27 @@
 import AppKit
 import Foundation
 
+/// Detailed result of a single file manager provider fetch, distinguishing definitive
+/// non-error completions (including confirmed 0-window states) from transient failures
+/// (e.g. pending/denied TCC, timeout, cancellation) so `ProviderAggregator` only marks a
+/// provider clean on non-cancelled, non-error completions.
+public struct ProviderFetchOutcome: Sendable {
+    public let entries: [FolderEntry]
+    public let isDefinitive: Bool
+
+    public init(entries: [FolderEntry], isDefinitive: Bool) {
+        self.entries = entries
+        self.isDefinitive = isDefinitive
+    }
+}
+
+/// Optional refinement adopted by concrete providers (`FinderProvider`, `QSpaceProvider`,
+/// `BloomProvider`) to surface definitive vs transient-error completion status without
+/// altering `FileManagerProvider`'s public protocol contract.
+public protocol DetailedFileManagerProvider: FileManagerProvider {
+    func fetchOpenFoldersDetailed() async -> ProviderFetchOutcome
+}
+
 /// Aggregates, ranks, deduplicates, coalesces, and caches open folders across Finder, Bloom, QSpace,
 /// user Favorites, and Recent folders.
 ///
@@ -407,17 +428,13 @@ public final class ProviderAggregator: FolderAggregating, @unchecked Sendable {
         var providersToQuery: [(index: Int, provider: any FileManagerProvider)] = []
 
         lock.withLock {
-            let hasAnyCachedLiveEntries = activeProviders.contains { idx, _ in
-                !(lastEntriesByProviderIndex[idx]?.isEmpty ?? true)
-            }
-
             for (idx, provider) in activeProviders {
                 let cached = lastEntriesByProviderIndex[idx]
                 if let cached {
                     progressiveResults[idx] = (provider.kind, cached)
                 }
 
-                if mode == .smartFreshness && freshRefreshWindow > 0 && hasAnyCachedLiveEntries {
+                if mode == .smartFreshness && freshRefreshWindow > 0 {
                     let isDirty = dirtyProviders.contains(provider.kind)
                     let lastRefreshed = lastRefreshedAtByKind[provider.kind]
                     let isFresh = lastRefreshed.map { currentTime.timeIntervalSince($0) < freshRefreshWindow } ?? false
@@ -544,12 +561,18 @@ public final class ProviderAggregator: FolderAggregating, @unchecked Sendable {
             let created = SharedProviderFetch(startGeneration: startGen, initialWaiterID: waiterID)
             inFlightFetchesByProviderIndex[providerIndex] = created
             let task = Task.detached(priority: .userInitiated) { [weak self, provider, created] in
-                let entries = await provider.fetchOpenFolders()
+                let outcome: ProviderFetchOutcome
+                if let detailed = provider as? any DetailedFileManagerProvider {
+                    outcome = await detailed.fetchOpenFoldersDetailed()
+                } else {
+                    let entries = await provider.fetchOpenFolders()
+                    outcome = ProviderFetchOutcome(entries: entries, isDefinitive: true)
+                }
                 self?.completeSharedFetch(
                     providerIndex: providerIndex,
                     kind: provider.kind,
                     shared: created,
-                    entries: entries,
+                    outcome: outcome,
                     wasCancelled: Task.isCancelled
                 )
             }
@@ -566,7 +589,7 @@ public final class ProviderAggregator: FolderAggregating, @unchecked Sendable {
         providerIndex: Int,
         kind: FileManagerKind,
         shared: SharedProviderFetch,
-        entries: [FolderEntry],
+        outcome: ProviderFetchOutcome,
         wasCancelled: Bool
     ) {
         let finishedAt = now()
@@ -574,8 +597,8 @@ public final class ProviderAggregator: FolderAggregating, @unchecked Sendable {
             if inFlightFetchesByProviderIndex[providerIndex]?.token == shared.token {
                 inFlightFetchesByProviderIndex.removeValue(forKey: providerIndex)
             }
-            if !wasCancelled {
-                lastEntriesByProviderIndex[providerIndex] = entries
+            if !wasCancelled && outcome.isDefinitive {
+                lastEntriesByProviderIndex[providerIndex] = outcome.entries
                 lastRefreshedAtByKind[kind] = finishedAt
                 // Only clear dirty flag if no new dirty event arrived while this fetch was in flight.
                 let currentGen = dirtyGenerationByKind[kind, default: 0]
@@ -584,7 +607,7 @@ public final class ProviderAggregator: FolderAggregating, @unchecked Sendable {
                 }
             }
         }
-        shared.complete(with: entries)
+        shared.complete(with: outcome.entries)
     }
 
     private func removeSharedFetchIfMatching(providerIndex: Int, token: UUID) {

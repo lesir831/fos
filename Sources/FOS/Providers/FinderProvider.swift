@@ -12,7 +12,7 @@ import Foundation
 /// 3. Fallback: `AXUIElement` inspection (`AXWindow` + `AXStandardWindow` -> `AXDocument` /
 ///    `AXURL` / `AXProxy` / toolbar / path-bar leaf) whenever Automation TCC (`-1743`/`-1744`)
 ///    or AppleScript fails, or as a safety net if AppleScript returns empty output while Finder is running.
-public struct FinderProvider: FileManagerProvider {
+public struct FinderProvider: DetailedFileManagerProvider {
     public static let bundleIdentifier = "com.apple.finder"
 
     public let kind: FileManagerKind = .finder
@@ -55,9 +55,13 @@ public struct FinderProvider: FileManagerProvider {
     }
 
     public func fetchOpenFolders() async -> [FolderEntry] {
+        await fetchOpenFoldersDetailed().entries
+    }
+
+    public func fetchOpenFoldersDetailed() async -> ProviderFetchOutcome {
         let runningInstances = appQuery.runningInstances(bundleIdentifier: Self.bundleIdentifier)
         guard !runningInstances.isEmpty else {
-            return []
+            return ProviderFetchOutcome(entries: [], isDefinitive: true)
         }
 
         do {
@@ -65,13 +69,14 @@ public struct FinderProvider: FileManagerProvider {
                 let result = try await directAEClient.queryFinderWindowsResult(timeout: timeout)
                 switch result {
                 case .confirmedEmpty:
-                    return []
+                    return ProviderFetchOutcome(entries: [], isDefinitive: true)
                 case .records(let records):
-                    return Self.parseDirectRecords(
+                    let parsed = Self.parseDirectRecords(
                         records,
                         bundleIdentifier: Self.bundleIdentifier,
                         fileSystem: fileSystem
                     )
+                    return ProviderFetchOutcome(entries: parsed, isDefinitive: true)
                 }
             }
 
@@ -86,24 +91,27 @@ public struct FinderProvider: FileManagerProvider {
                 fileSystem: fileSystem
             )
             if !entries.isEmpty {
-                return entries
+                return ProviderFetchOutcome(entries: entries, isDefinitive: true)
             }
             // Safety net for legacy AppleScript path: if AppleScript returned 0 usable folders
             // while Finder is running, check AXUIElement.
-            return fetchViaAccessibility(instances: runningInstances)
+            let axEntries = fetchViaAccessibility(instances: runningInstances)
+            return ProviderFetchOutcome(entries: axEntries, isDefinitive: !axEntries.isEmpty)
         } catch is CancellationError {
             FOSLogger.providers.debug("Finder fetch cancelled")
-            return []
+            return ProviderFetchOutcome(entries: [], isDefinitive: false)
         } catch let error as AppleScriptError {
             guard error.shouldFallbackToAccessibility else {
                 FOSLogger.providers.debug("Finder AppleEvent aborted without AX fallback: \(error.localizedDescription)")
-                return []
+                return ProviderFetchOutcome(entries: [], isDefinitive: false)
             }
             FOSLogger.providers.info("Finder AppleEvent unavailable (\(error.localizedDescription)); falling back to AXUIElement")
-            return fetchViaAccessibility(instances: runningInstances)
+            let axEntries = fetchViaAccessibility(instances: runningInstances)
+            return ProviderFetchOutcome(entries: axEntries, isDefinitive: !axEntries.isEmpty)
         } catch {
             FOSLogger.providers.warning("Finder AppleEvent failed (\(error.localizedDescription)); falling back to AXUIElement")
-            return fetchViaAccessibility(instances: runningInstances)
+            let axEntries = fetchViaAccessibility(instances: runningInstances)
+            return ProviderFetchOutcome(entries: axEntries, isDefinitive: !axEntries.isEmpty)
         }
     }
 

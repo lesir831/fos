@@ -310,11 +310,13 @@ public extension DirectAppleEventQuerying {
 /// - **Zero OpenScripting / `yara.framework` footprint**: talks directly over CoreServices `AE.framework`
 ///   (already mapped by AppKit at 0 KB extra RAM), eliminating the ~45 MB dirty heap caused by in-process
 ///   `NSAppleScript` (`AppleScript.component` -> `XprotectFramework` -> `yara`).
-/// - **Per-target-bundleID serialization**: every target app has its own serial GCD queue so different
-///   file managers (Finder, QSpace, Bloom) still query in parallel, while overlapping calls targeting the
-///   same app NEVER collide on Cocoa Scripting's AE Mach reply port (eliminating the ~507ms AE stall).
+/// - **Process-wide `AESendMessage` serialization**: all CoreServices AppleEvents dispatch through a
+///   single serial GCD queue (keeping TCC `authorizer` outside), eliminating `AE.framework`'s
+///   process-global Mach reply-port collision (~503ms stall observed when Finder and QSpace issue
+///   concurrent `AESendMessage` calls) while keeping sequential multi-provider latency ~5–7ms total
+///   and avoiding extra worker-thread malloc magazines.
 /// - **Cooperative per-AE cancellation**: checks cancellation before every `sendGet` / `sendCount` so
-///   aborted refreshes immediately release the per-bundleID serial queue.
+///   aborted refreshes immediately release the serial AE queue.
 /// - **Minimal AE round-trips**:
 ///   - Finder: 1 AE (`URL of target of every Finder window`) -> `.confirmedEmpty` on empty list / `-1728`.
 ///   - QSpace: 3 AEs (`PanE.RtIt.UlSr`, `AtPn.RtIt.UlSr`, `QsTb.RtIt.UlSr`), dropping unused `pnam`/`PanE.ID`.
@@ -356,8 +358,14 @@ public final class DirectAppleEventClient: DirectAppleEventQuerying, @unchecked 
         _ timeout: TimeInterval
     ) throws -> SendOutcome
 
-    private let serialQueuesLock = NSLock()
-    private var serialQueuesByBundleID: [String: DispatchQueue] = [:]
+    /// Process-wide serial queue guarding real `AESendMessage` calls so two threads never contend
+    /// on CoreServices `AE.framework`'s global Mach reply port (~503ms collision stall).
+    private static let processWideAEQueue = DispatchQueue(
+        label: "net.lesir.fos.direct-ae.serial",
+        qos: .userInitiated
+    )
+
+    private let aeSerialQueue: DispatchQueue
     private let timerQueue: DispatchQueue
     private let appQuery: any ApplicationQuerying
     private let authorizer: @Sendable (String, TimeInterval) async throws -> Void
@@ -390,6 +398,7 @@ public final class DirectAppleEventClient: DirectAppleEventQuerying, @unchecked 
         }
         self.customEventSender = nil
         self.bloomSchemaLoader = Self.defaultBloomSchemaLoader
+        self.aeSerialQueue = Self.processWideAEQueue
         self.timerQueue = DispatchQueue(
             label: "net.lesir.fos.direct-ae.timer",
             qos: .userInitiated
@@ -410,6 +419,9 @@ public final class DirectAppleEventClient: DirectAppleEventQuerying, @unchecked 
         self.runningStateInvalidator = runningStateInvalidator
         self.customEventSender = eventSender
         self.bloomSchemaLoader = bloomSchemaLoader ?? Self.defaultBloomSchemaLoader
+        self.aeSerialQueue = eventSender == nil
+            ? Self.processWideAEQueue
+            : DispatchQueue(label: "net.lesir.fos.direct-ae.serial.test", qos: .userInitiated)
         self.timerQueue = DispatchQueue(
             label: "net.lesir.fos.direct-ae.timer",
             qos: .userInitiated
@@ -421,21 +433,6 @@ public final class DirectAppleEventClient: DirectAppleEventQuerying, @unchecked 
             return nil
         }
         return BloomSDEFParser.loadSchema(forAppBundleURL: appURL)
-    }
-
-    private func serialQueue(for bundleIdentifier: String) -> DispatchQueue {
-        let key = bundleIdentifier.lowercased()
-        return serialQueuesLock.withLock {
-            if let existing = serialQueuesByBundleID[key] {
-                return existing
-            }
-            let queue = DispatchQueue(
-                label: "net.lesir.fos.direct-ae.serial.\(key)",
-                qos: .userInitiated
-            )
-            serialQueuesByBundleID[key] = queue
-            return queue
-        }
     }
 
     private func resolvedBloomSchema() -> BloomSDEFSchema? {
@@ -1524,7 +1521,7 @@ public final class DirectAppleEventClient: DirectAppleEventQuerying, @unchecked 
         return outer
     }
 
-    // MARK: - Per-BundleID Serialized Bounded Execution with Autoreleasepool
+    // MARK: - Process-Wide Serialized Bounded Execution with Autoreleasepool
 
     private func runWithTimeout<T: Sendable>(
         bundleIdentifier: String,
@@ -1532,7 +1529,7 @@ public final class DirectAppleEventClient: DirectAppleEventQuerying, @unchecked 
         work: @escaping @Sendable (_ isCancelled: () -> Bool) throws -> T
     ) async throws -> T {
         let box = DirectAEOneShotBox<Result<T, Error>>()
-        let targetQueue = serialQueue(for: bundleIdentifier)
+        let targetQueue = aeSerialQueue
 
         let outcome: Result<T, Error> = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in

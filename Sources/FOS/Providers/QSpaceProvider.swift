@@ -13,7 +13,7 @@ import Foundation
 ///    reading `urlstr` and `name` of `root item`.
 /// 3. Strictly filter to local `file://` directory URLs (skip `ftp://`, `sftp://`, `smb://`, `qs://`, non-directories).
 /// 4. Fallback: `AXUIElement` inspection (`kAXDocumentAttribute` and path-bar elements) when Automation TCC fails.
-public struct QSpaceProvider: FileManagerProvider {
+public struct QSpaceProvider: DetailedFileManagerProvider {
     public static let proBundleIdentifier = "com.jinghaoshe.qspace.pro"
     public static let standardBundleIdentifier = "com.jinghaoshe.qspace"
     public static let bundleIdentifiers: [String] = FileManagerKind.qspace.bundleIdentifiers
@@ -63,35 +63,44 @@ public struct QSpaceProvider: FileManagerProvider {
     }
 
     public func fetchOpenFolders() async -> [FolderEntry] {
+        await fetchOpenFoldersDetailed().entries
+    }
+
+    public func fetchOpenFoldersDetailed() async -> ProviderFetchOutcome {
         let runningVariants: [(bundleID: String, instances: [RunningAppInstance])] = Self.bundleIdentifiers.compactMap { id in
             let instances = appQuery.runningInstances(bundleIdentifier: id)
             return instances.isEmpty ? nil : (id, instances)
         }
 
         guard !runningVariants.isEmpty else {
-            return []
+            return ProviderFetchOutcome(entries: [], isDefinitive: true)
         }
 
         if runningVariants.count == 1 {
             let variant = runningVariants[0]
-            return await fetchVariant(bundleID: variant.bundleID, instances: variant.instances)
+            return await fetchVariantDetailed(bundleID: variant.bundleID, instances: variant.instances)
         }
 
         // Both QSpace Pro and QSpace Standard are running: query both and merge deterministically.
         var combined: [FolderEntry] = []
+        var allDefinitive = true
         for variant in runningVariants {
-            let variantEntries = await fetchVariant(bundleID: variant.bundleID, instances: variant.instances)
-            combined.append(contentsOf: variantEntries)
+            let outcome = await fetchVariantDetailed(bundleID: variant.bundleID, instances: variant.instances)
+            combined.append(contentsOf: outcome.entries)
+            if !outcome.isDefinitive {
+                allDefinitive = false
+            }
         }
-        return Self.deduplicateAndRank(combined)
+        let merged = Self.deduplicateAndRank(combined)
+        return ProviderFetchOutcome(entries: merged, isDefinitive: allDefinitive || !merged.isEmpty)
     }
 
     // MARK: - Single Variant Fetch
 
-    private func fetchVariant(
+    private func fetchVariantDetailed(
         bundleID: String,
         instances: [RunningAppInstance]
-    ) async -> [FolderEntry] {
+    ) async -> ProviderFetchOutcome {
         do {
             if let directAEClient {
                 let result = try await directAEClient.queryQSpaceFoldersResult(
@@ -100,15 +109,16 @@ public struct QSpaceProvider: FileManagerProvider {
                 )
                 switch result {
                 case .confirmedEmpty:
-                    return []
+                    return ProviderFetchOutcome(entries: [], isDefinitive: true)
                 case .records(let records):
                     // Even if all returned URLs were remote (`sftp://`/`smb://`) and filtered out,
                     // DirectAE succeeded definitively — never trigger 220-node AX traversal.
-                    return Self.parseDirectRecords(
+                    let parsed = Self.parseDirectRecords(
                         records,
                         bundleIdentifier: bundleID,
                         fileSystem: fileSystem
                     )
+                    return ProviderFetchOutcome(entries: parsed, isDefinitive: true)
                 }
             }
 
@@ -123,24 +133,27 @@ public struct QSpaceProvider: FileManagerProvider {
                 fileSystem: fileSystem
             )
             if !entries.isEmpty {
-                return entries
+                return ProviderFetchOutcome(entries: entries, isDefinitive: true)
             }
             // Safety net for legacy AppleScript path: if AppleScript returned 0 usable folders
             // while QSpace is running, fall back to zero-TCC AXUIElement inspection.
-            return fetchViaAccessibility(bundleID: bundleID, instances: instances)
+            let axEntries = fetchViaAccessibility(bundleID: bundleID, instances: instances)
+            return ProviderFetchOutcome(entries: axEntries, isDefinitive: !axEntries.isEmpty)
         } catch is CancellationError {
             FOSLogger.providers.debug("QSpace (\(bundleID)) fetch cancelled")
-            return []
+            return ProviderFetchOutcome(entries: [], isDefinitive: false)
         } catch let error as AppleScriptError {
             guard error.shouldFallbackToAccessibility else {
                 FOSLogger.providers.debug("QSpace (\(bundleID)) AppleEvent aborted without AX fallback: \(error.localizedDescription)")
-                return []
+                return ProviderFetchOutcome(entries: [], isDefinitive: false)
             }
             FOSLogger.providers.info("QSpace (\(bundleID)) AppleEvent unavailable (\(error.localizedDescription)); falling back to AXUIElement")
-            return fetchViaAccessibility(bundleID: bundleID, instances: instances)
+            let axEntries = fetchViaAccessibility(bundleID: bundleID, instances: instances)
+            return ProviderFetchOutcome(entries: axEntries, isDefinitive: !axEntries.isEmpty)
         } catch {
             FOSLogger.providers.warning("QSpace (\(bundleID)) AppleEvent failed (\(error.localizedDescription)); falling back to AXUIElement")
-            return fetchViaAccessibility(bundleID: bundleID, instances: instances)
+            let axEntries = fetchViaAccessibility(bundleID: bundleID, instances: instances)
+            return ProviderFetchOutcome(entries: axEntries, isDefinitive: !axEntries.isEmpty)
         }
     }
 

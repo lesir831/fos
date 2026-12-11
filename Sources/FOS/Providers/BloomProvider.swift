@@ -11,7 +11,7 @@ import Foundation
 /// 3. Normalizes both `"file:///..."` URLs and raw POSIX `"/Users/..."` / `"~/..."` strings into
 ///    existing local directory URLs in priority order (front window active -> panes -> tabs -> back windows).
 /// 4. Fallback: `AXUIElement` inspection (`kAXDocumentAttribute` + path/title text starting with `/` or `~`).
-public struct BloomProvider: FileManagerProvider {
+public struct BloomProvider: DetailedFileManagerProvider {
     public static let bundleIdentifier = "com.asiafu.Bloom"
 
     public let kind: FileManagerKind = .bloom
@@ -54,9 +54,13 @@ public struct BloomProvider: FileManagerProvider {
     }
 
     public func fetchOpenFolders() async -> [FolderEntry] {
+        await fetchOpenFoldersDetailed().entries
+    }
+
+    public func fetchOpenFoldersDetailed() async -> ProviderFetchOutcome {
         let runningInstances = appQuery.runningInstances(bundleIdentifier: Self.bundleIdentifier)
         guard !runningInstances.isEmpty else {
-            return []
+            return ProviderFetchOutcome(entries: [], isDefinitive: true)
         }
 
         // Fast zero-OSA Direct CoreServices AppleEvent path (avoids 120–190ms `/usr/bin/osascript` spawn).
@@ -65,26 +69,28 @@ public struct BloomProvider: FileManagerProvider {
                 if let directResult = try await directAEClient.queryBloomFoldersResult(timeout: timeout) {
                     switch directResult {
                     case .confirmedEmpty:
-                        return []
+                        return ProviderFetchOutcome(entries: [], isDefinitive: true)
                     case .records(let records):
-                        return Self.parseDirectRecords(
+                        let parsed = Self.parseDirectRecords(
                             records,
                             bundleIdentifier: Self.bundleIdentifier,
                             fileSystem: fileSystem
                         )
+                        return ProviderFetchOutcome(entries: parsed, isDefinitive: true)
                     }
                 }
             } catch is CancellationError {
                 FOSLogger.providers.debug("Bloom DirectAE fetch cancelled")
-                return []
+                return ProviderFetchOutcome(entries: [], isDefinitive: false)
             } catch let error as AppleScriptError {
                 switch error {
                 case .cancelled, .applicationNotRunning:
                     FOSLogger.providers.debug("Bloom DirectAE aborted without fallback: \(error.localizedDescription)")
-                    return []
+                    return ProviderFetchOutcome(entries: [], isDefinitive: false)
                 case .permissionDenied, .requiresUserConsent, .timedOut:
                     FOSLogger.providers.info("Bloom DirectAE unavailable (\(error.localizedDescription)); falling back to AXUIElement")
-                    return fetchViaAccessibility(instances: runningInstances)
+                    let axEntries = fetchViaAccessibility(instances: runningInstances)
+                    return ProviderFetchOutcome(entries: axEntries, isDefinitive: !axEntries.isEmpty)
                 case .compilationFailed, .executionFailed:
                     FOSLogger.providers.info("Bloom DirectAE execution fallback (\(error.localizedDescription)); trying AppleScript compatibility scripts")
                 }
@@ -114,12 +120,12 @@ public struct BloomProvider: FileManagerProvider {
                     fileSystem: fileSystem
                 )
                 if !entries.isEmpty {
-                    return entries
+                    return ProviderFetchOutcome(entries: entries, isDefinitive: true)
                 }
                 break
             } catch is CancellationError {
                 FOSLogger.providers.debug("Bloom fetch cancelled")
-                return []
+                return ProviderFetchOutcome(entries: [], isDefinitive: false)
             } catch let error as AppleScriptError {
                 if case .compilationFailed = error, idx < scripts.count - 1 {
                     FOSLogger.providers.debug("Bloom AppleScript variant \(idx) failed compilation (\(error.localizedDescription)); trying compatibility script")
@@ -127,22 +133,25 @@ public struct BloomProvider: FileManagerProvider {
                 }
                 guard error.shouldFallbackToAccessibility else {
                     FOSLogger.providers.debug("Bloom AppleScript aborted without AX fallback: \(error.localizedDescription)")
-                    return []
+                    return ProviderFetchOutcome(entries: [], isDefinitive: false)
                 }
                 FOSLogger.providers.info("Bloom AppleScript unavailable (\(error.localizedDescription)); falling back to AXUIElement")
-                return fetchViaAccessibility(instances: runningInstances)
+                let axEntries = fetchViaAccessibility(instances: runningInstances)
+                return ProviderFetchOutcome(entries: axEntries, isDefinitive: !axEntries.isEmpty)
             } catch {
                 FOSLogger.providers.warning("Bloom AppleScript failed (\(error.localizedDescription)); falling back to AXUIElement")
-                return fetchViaAccessibility(instances: runningInstances)
+                let axEntries = fetchViaAccessibility(instances: runningInstances)
+                return ProviderFetchOutcome(entries: axEntries, isDefinitive: !axEntries.isEmpty)
             }
         }
 
         // If AppleScript compiled & succeeded with empty output (e.g. SDEF property change or 0 windows),
         // perform a fast zero-TCC AX check as a safety net.
         if appleScriptSucceeded {
-            return fetchViaAccessibility(instances: runningInstances)
+            let axEntries = fetchViaAccessibility(instances: runningInstances)
+            return ProviderFetchOutcome(entries: axEntries, isDefinitive: !axEntries.isEmpty)
         }
-        return []
+        return ProviderFetchOutcome(entries: [], isDefinitive: false)
     }
 
     // MARK: - AX Fallback

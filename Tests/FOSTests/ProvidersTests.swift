@@ -2339,7 +2339,7 @@ final class ProvidersTests: XCTestCase {
         XCTAssertEqual(state.counts().running, 3)
     }
 
-    func testDirectAppleEventClientPerBundleSerializationParallelCrossBundleAndCancellation() async throws {
+    func testDirectAppleEventClientProcessWideSerializationAndCancellation() async throws {
         final class TransportSpy: @unchecked Sendable {
             private let lock = NSLock()
             private var inFlightByBundle: [String: Int] = [:]
@@ -2466,8 +2466,8 @@ final class ProvidersTests: XCTestCase {
         )
 
         // 1. Three concurrent QSpace queries + one Finder query:
-        //    - Same-bundle QSpace queries MUST serialize (maxInFlight == 1 -> zero 507ms AE collision!)
-        //    - Cross-bundle Finder + QSpace queries MUST still run in parallel (maxTotal >= 2!)
+        //    - ALL AppleEvents MUST serialize process-wide (maxTotal == 1 -> eliminates AE.framework's
+        //      process-global 503ms Mach reply-port collision between Finder and QSpace!).
         async let q1 = client.queryQSpaceFoldersResult(bundleIdentifier: QSpaceProvider.proBundleIdentifier, timeout: 2.0)
         async let q2 = client.queryQSpaceFoldersResult(bundleIdentifier: QSpaceProvider.proBundleIdentifier, timeout: 2.0)
         async let q3 = client.queryQSpaceFoldersResult(bundleIdentifier: QSpaceProvider.proBundleIdentifier, timeout: 2.0)
@@ -2477,7 +2477,7 @@ final class ProvidersTests: XCTestCase {
         let snap = spy.snapshot()
 
         XCTAssertEqual(snap.maxPerBundle[QSpaceProvider.proBundleIdentifier], 1, "Same target bundle ID must be strictly serialized")
-        XCTAssertGreaterThanOrEqual(snap.maxTotal, 2, "Different target apps (Finder & QSpace) must execute concurrently")
+        XCTAssertEqual(snap.maxTotal, 1, "All DirectAppleEventClient AESendMessage calls must serialize process-wide to prevent 503ms AE.framework reply-port stalls")
         XCTAssertEqual(snap.callsByBundle[FinderProvider.bundleIdentifier], 1, "Finder fast path must complete in exactly 1 AE")
         XCTAssertEqual(snap.callsByBundle[QSpaceProvider.proBundleIdentifier], 9, "Each QSpace 3-AE fast-path query must send exactly 3 AEs (3 * 3 = 9)")
 
@@ -3001,5 +3001,136 @@ final class ProvidersTests: XCTestCase {
 
         watcher.handleObservedEvent(from: 9999)
         XCTAssertEqual(activityNotifications.count, 1, "AX event must post immediate dirty notification before debounce timer")
+    }
+
+    func testProviderAggregatorSmartFreshnessSkipsConfirmedEmptyAndRetriesTransientErrors() async {
+        final class ScriptableDirectAE: DirectAppleEventQuerying, @unchecked Sendable {
+            private let lock = NSLock()
+            private var finderCallCount = 0
+            private var qspaceCallCount = 0
+            private var finderBehavior: @Sendable () throws -> DirectAEQueryResult<DirectFinderWindowRecord>
+            private var qspaceBehavior: @Sendable () throws -> DirectAEQueryResult<DirectQSpaceFolderRecord>
+
+            init(
+                finder: @escaping @Sendable () throws -> DirectAEQueryResult<DirectFinderWindowRecord>,
+                qspace: @escaping @Sendable () throws -> DirectAEQueryResult<DirectQSpaceFolderRecord>
+            ) {
+                self.finderBehavior = finder
+                self.qspaceBehavior = qspace
+            }
+
+            func setFinder(_ handler: @escaping @Sendable () throws -> DirectAEQueryResult<DirectFinderWindowRecord>) {
+                lock.withLock { finderBehavior = handler }
+            }
+
+            func counts() -> (finder: Int, qspace: Int) {
+                lock.withLock { (finderCallCount, qspaceCallCount) }
+            }
+
+            func queryFinderWindows(timeout: TimeInterval) async throws -> [DirectFinderWindowRecord] {
+                try await queryFinderWindowsResult(timeout: timeout).records
+            }
+
+            func queryQSpaceFolders(bundleIdentifier: String, timeout: TimeInterval) async throws -> [DirectQSpaceFolderRecord] {
+                try await queryQSpaceFoldersResult(bundleIdentifier: bundleIdentifier, timeout: timeout).records
+            }
+
+            func queryFinderWindowsResult(timeout: TimeInterval) async throws -> DirectAEQueryResult<DirectFinderWindowRecord> {
+                let handler = lock.withLock { () -> @Sendable () throws -> DirectAEQueryResult<DirectFinderWindowRecord> in
+                    finderCallCount += 1
+                    return finderBehavior
+                }
+                return try handler()
+            }
+
+            func queryQSpaceFoldersResult(bundleIdentifier: String, timeout: TimeInterval) async throws -> DirectAEQueryResult<DirectQSpaceFolderRecord> {
+                let handler = lock.withLock { () -> @Sendable () throws -> DirectAEQueryResult<DirectQSpaceFolderRecord> in
+                    qspaceCallCount += 1
+                    return qspaceBehavior
+                }
+                return try handler()
+            }
+        }
+
+        let runningQuery = MockApplicationQuery(
+            installed: [FinderProvider.bundleIdentifier, QSpaceProvider.proBundleIdentifier],
+            running: [
+                FinderProvider.bundleIdentifier: [RunningAppInstance(bundleIdentifier: FinderProvider.bundleIdentifier, processIdentifier: 3001)],
+                QSpaceProvider.proBundleIdentifier: [RunningAppInstance(bundleIdentifier: QSpaceProvider.proBundleIdentifier, processIdentifier: 3002)]
+            ]
+        )
+        let forbiddenExecutor = MockAppleScriptExecutor { _, _, _, _ in
+            XCTFail("osascript executor must not run when DirectAE is injected")
+            return ""
+        }
+        let emptyAX = MockAXFolderReader()
+        let directAE = ScriptableDirectAE(
+            finder: { .confirmedEmpty },
+            qspace: { .confirmedEmpty }
+        )
+
+        let finder = FinderProvider(executor: forbiddenExecutor, appQuery: runningQuery, axReader: emptyAX, fileSystem: PermissiveFileSystem(), directAEClient: directAE)
+        let qspace = QSpaceProvider(executor: forbiddenExecutor, appQuery: runningQuery, axReader: emptyAX, fileSystem: PermissiveFileSystem(), directAEClient: directAE)
+
+        let clock = ManualClock()
+        let aggregator = ProviderAggregator(
+            providers: [finder, qspace],
+            cacheTTL: 1.0,
+            freshRefreshWindow: 1.0,
+            now: { clock.now() },
+            notificationCenter: NotificationCenter(),
+            workspaceNotificationCenter: nil,
+            distributedNotificationCenter: nil
+        )
+
+        let favURL = URL(fileURLWithPath: "/Users/lesir/FavOnly", isDirectory: true)
+
+        // 1. Both Finder and QSpace legitimately return .confirmedEmpty (0 open windows).
+        let first = await aggregator.refreshAllFoldersStreaming(
+            enabledKinds: [.finder, .qspace, .favorite],
+            favorites: [favURL],
+            forceRefresh: false
+        )
+        XCTAssertEqual(first.map(\.path), ["/Users/lesir/FavOnly"])
+        XCTAssertEqual(directAE.counts().finder, 1)
+        XCTAssertEqual(directAE.counts().qspace, 1)
+        XCTAssertFalse(aggregator.dirtyProviderKinds.contains(.finder))
+        XCTAssertFalse(aggregator.dirtyProviderKinds.contains(.qspace))
+
+        // 2. Within < 1.0s while clean: forceRefresh: false MUST skip redundant live AEs even with 0 live folders!
+        clock.advance(by: 0.3)
+        let second = await aggregator.refreshAllFoldersStreaming(
+            enabledKinds: [.finder, .qspace, .favorite],
+            favorites: [favURL],
+            forceRefresh: false
+        )
+        XCTAssertEqual(second.map(\.path), ["/Users/lesir/FavOnly"])
+        XCTAssertEqual(directAE.counts().finder, 1, "Clean confirmed-empty Finder must skip redundant live AE")
+        XCTAssertEqual(directAE.counts().qspace, 1, "Clean confirmed-empty QSpace must skip redundant live AE")
+
+        // 3. Transient error (TCC requiresUserConsent + empty AX fallback) MUST leave provider dirty so next refresh retries!
+        directAE.setFinder { throw AppleScriptError.requiresUserConsent(bundleIdentifier: FinderProvider.bundleIdentifier) }
+        aggregator.markDirty(.finder)
+        _ = await aggregator.refreshAllFoldersStreaming(
+            enabledKinds: [.finder, .qspace, .favorite],
+            favorites: [favURL],
+            forceRefresh: false
+        )
+        XCTAssertEqual(directAE.counts().finder, 2)
+        XCTAssertEqual(directAE.counts().qspace, 1, "Clean QSpace must still be skipped")
+        XCTAssertTrue(aggregator.dirtyProviderKinds.contains(.finder), "Transient TCC/error empty completion must NOT mark Finder clean")
+
+        // Next call within < 1.0s retries Finder live and picks up recovered folder immediately
+        clock.advance(by: 0.1)
+        directAE.setFinder { .records([DirectFinderWindowRecord(windowIndex: 1, rawLocation: "file:///Users/lesir/RecoveredFinder/")]) }
+        let recovered = await aggregator.refreshAllFoldersStreaming(
+            enabledKinds: [.finder, .qspace, .favorite],
+            favorites: [favURL],
+            forceRefresh: false
+        )
+        XCTAssertEqual(recovered.map(\.path), ["/Users/lesir/RecoveredFinder", "/Users/lesir/FavOnly"])
+        XCTAssertEqual(directAE.counts().finder, 3)
+        XCTAssertEqual(directAE.counts().qspace, 1)
+        XCTAssertFalse(aggregator.dirtyProviderKinds.contains(.finder))
     }
 }
