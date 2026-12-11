@@ -4,7 +4,7 @@ English | [简体中文](README_ZH.md)
 
 A native macOS (`arm64`-only) AppKit utility inspired by Windows Listary's Open/Save dialog quick-jump bar. Whenever a macOS Open or Save panel appears, FOS attaches a lightweight, filterable quick-jump bar directly below the dialog so you can instantly filter and jump to folders currently open in **Finder**, **Bloom**, and **QSpace**, as well as pinned favorites and recent folders.
 
-- **Latest Version**: `1.1.0`
+- **Latest Version**: `1.1.1`
 - **Bundle ID**: `net.lesir.fos`
 - **Architecture**: Strictly Apple Silicon (`arm64` only, no `x86_64`)
 - **UI Stack**: Pure imperative AppKit (`NSPanel`, `NSViewController`, `NSTableView`, `NSVisualEffectView`, `NSStatusItem`) — no SwiftUI
@@ -39,7 +39,7 @@ A native macOS (`arm64`-only) AppKit utility inspired by Windows Listary's Open/
 
 ## Installation
 
-1. Download **`FOS-1.1.0-arm64.dmg`** from the [GitHub Releases](https://github.com/lesir831/fos/releases) page.
+1. Download **`FOS-1.1.1-arm64.dmg`** from the [GitHub Releases](https://github.com/lesir831/fos/releases) page.
 2. Open the `.dmg` and drag **FOS.app** into your **Applications** folder.
 3. Launch **FOS** from Applications (it lives in the menu bar) and grant the required permissions when prompted.
 
@@ -88,7 +88,7 @@ swift test --arch arm64
 # Auto-selects your "Developer ID Application" certificate with Hardened Runtime + Apple secure timestamp.
 ./scripts/build_app.sh --configuration release
 
-# Build & sign distributable arm64 DMG -> build/FOS-1.1.0-arm64.dmg
+# Build & sign distributable arm64 DMG -> build/FOS-1.1.1-arm64.dmg
 # Packages FOS.app + Applications symlink + HiDPI background (Resources/DMG/background.tiff)
 # + custom volume icon + Finder .DS_Store layout, signs the DMG, and verifies all contents.
 ./scripts/build_dmg.sh --rebuild
@@ -99,7 +99,7 @@ swift test --arch arm64
 ./scripts/build_dmg.sh --rebuild --notarize-profile <profile-name>
 
 # Optional: deterministically regenerate Resources/DMG/background.{png,@2x.png,tiff}
-swift ./scripts/generate_dmg_background.swift --version 1.1.0
+swift ./scripts/generate_dmg_background.swift --version 1.1.1
 
 # Optional: explicit local ad-hoc build (no Developer ID certificate, no Hardened Runtime)
 ./scripts/build_app.sh --configuration debug --adhoc
