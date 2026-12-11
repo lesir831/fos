@@ -753,64 +753,31 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
             let isCreationTrigger = (triggerNotification == AXNotificationName.windowCreated)
                 || (triggerNotification == AXNotificationName.sheetCreated)
             let isSheetTrigger = (triggerNotification == AXNotificationName.sheetCreated)
+            let appElement = AccessibilityHelper.applicationElement(pid: app.pid, timeout: passiveTimeout)
 
-            // 1. Direct-candidate fast path on `AXWindowCreated` / `AXSheetCreated`:
-            //    Inspect the newly created window/sheet in ONE batched AX IPC before `kAXFocusedWindow` updates!
-            if isCreationTrigger, let candidateElement {
-                let (candNode, candErr) = LiveAXNode.withBatchedWindowAttributes(
-                    candidateElement,
+            // Ultra-cheap idle safety-net fast path (~2 batched AX IPCs, 0 BFS, 0 CGWindowList calls):
+            // if the exact same settled non-dialog focused window is still focused with no attached sheets, skip immediately.
+            var prefetchedFocusedElement: AXUIElement?
+            var hasPrefetchedFocusedElement = false
+
+            if isIdleSafetyTick && !allowBackgroundWindowFallback && !isCreationTrigger {
+                let (focusedElement, focusedErr) = AccessibilityHelper.elementAttributeWithError(
+                    appElement,
+                    AXAttributeName.focusedWindow,
                     timeout: passiveTimeout
                 )
-                if candErr == .apiDisabled {
+                if focusedErr == .apiDisabled {
                     invalidateAccessibilityTrustCache()
                     idleNegativeCache = nil
                     return .none
                 }
-                if candErr == .cannotComplete {
+                if focusedErr == .cannotComplete {
                     idleNegativeCache = nil
-                    return .transientCandidate
+                    return .none
                 }
-                if candErr == .success {
-                    if let detected = detector.classifyDirectCandidate(
-                        candNode,
-                        appPID: app.pid,
-                        appBundleID: app.bundleIdentifier,
-                        appName: app.localizedName,
-                        windowNumberResolver: rawWindowNumberResolver,
-                        powerboxResolver: rawPowerboxResolver,
-                        probePowerbox: false,
-                        scanChildrenForSheets: isSheetTrigger
-                    ) {
-                        idleNegativeCache = nil
-                        lastInspectionWindowListRaw = lazyRawWindowList
-                        return .matched(info: detected.info, axElement: detected.node.element)
-                    }
-                    if detector.isTransientDialogCandidate(candNode) {
-                        idleNegativeCache = nil
-                        return .transientCandidate
-                    }
-                }
-            }
+                prefetchedFocusedElement = focusedElement
+                hasPrefetchedFocusedElement = true
 
-            let appElement = AccessibilityHelper.applicationElement(pid: app.pid, timeout: passiveTimeout)
-            let (focusedElement, focusedErr) = AccessibilityHelper.elementAttributeWithError(
-                appElement,
-                AXAttributeName.focusedWindow,
-                timeout: passiveTimeout
-            )
-            if focusedErr == .apiDisabled {
-                invalidateAccessibilityTrustCache()
-                idleNegativeCache = nil
-                return .none
-            }
-            if focusedErr == .cannotComplete {
-                idleNegativeCache = nil
-                return (triggerNotification != nil) ? .transientCandidate : .none
-            }
-
-            // Ultra-cheap idle safety-net fast path (~2 batched AX IPCs, 0 BFS, 0 CGWindowList calls):
-            // if the exact same settled non-dialog focused window is still focused with no attached sheets, skip immediately.
-            if isIdleSafetyTick && !allowBackgroundWindowFallback {
                 let isKnownFileManager = app.bundleIdentifier.map {
                     Self.idleFileManagerBundleIDs.contains($0.lowercased())
                 } ?? false
@@ -844,67 +811,187 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
                 }
             }
 
-            let appNode = LiveAXNode(appElement, timeout: passiveTimeout)
-            var prefetchedFocused: LiveAXNode?
-            var focusedAttrsError: AXError = .success
+            let directCandidateFetcher: (() -> (node: LiveAXNode?, error: AXError))? =
+                (isCreationTrigger && candidateElement != nil) ? {
+                    let element = candidateElement!
+                    let (candNode, candErr) = LiveAXNode.withBatchedWindowAttributes(
+                        element,
+                        timeout: passiveTimeout
+                    )
+                    return (candErr == .success ? candNode : nil, candErr)
+                } : nil
 
-            if let focusedElement {
+            var resolvedFocusedElement: AXUIElement?
+            let focusedWindowFetcher: () -> (node: LiveAXNode?, error: AXError) = {
+                let focusedElement: AXUIElement?
+                if hasPrefetchedFocusedElement {
+                    focusedElement = prefetchedFocusedElement
+                } else {
+                    let (fetched, focusedErr) = AccessibilityHelper.elementAttributeWithError(
+                        appElement,
+                        AXAttributeName.focusedWindow,
+                        timeout: passiveTimeout
+                    )
+                    if focusedErr == .apiDisabled || focusedErr == .cannotComplete {
+                        return (nil, focusedErr)
+                    }
+                    focusedElement = fetched
+                }
+                resolvedFocusedElement = focusedElement
+                guard let focusedElement else {
+                    return (nil, .success)
+                }
                 let batched = LiveAXNode.withBatchedWindowAttributes(
                     focusedElement,
                     timeout: passiveTimeout
                 )
-                if batched.error == .apiDisabled {
-                    invalidateAccessibilityTrustCache()
-                    idleNegativeCache = nil
-                    return .none
+                if batched.error == .apiDisabled || batched.error == .cannotComplete {
+                    return (nil, batched.error)
                 }
-                if batched.error == .cannotComplete {
-                    idleNegativeCache = nil
-                    return (triggerNotification != nil) ? .transientCandidate : .none
-                }
-                prefetchedFocused = batched.node
-                focusedAttrsError = batched.error
+                return (batched.node, batched.error)
             }
 
-            let detected = detector.detectDialog(
-                inApp: appNode,
+            let appNode = LiveAXNode(appElement, timeout: passiveTimeout)
+            let evaluation = Self.evaluateCreationAndFocusedProbe(
+                detector: detector,
                 appPID: app.pid,
                 appBundleID: app.bundleIdentifier,
                 appName: app.localizedName,
-                windowNumberResolver: rawWindowNumberResolver,
-                powerboxResolver: rawPowerboxResolver,
+                hasTriggerNotification: triggerNotification != nil,
+                isCreationTrigger: isCreationTrigger,
+                isSheetTrigger: isSheetTrigger,
+                fetchDirectCandidate: directCandidateFetcher,
+                fetchFocusedWindow: focusedWindowFetcher,
+                appNode: appNode,
                 allowBackgroundWindowFallback: allowBackgroundWindowFallback,
-                prefetchedFocusedWindow: .some(prefetchedFocused),
-                probePowerbox: false,
-                scanChildrenForSheets: isSheetTrigger
+                windowNumberResolver: rawWindowNumberResolver,
+                powerboxResolver: rawPowerboxResolver
             )
 
-            guard let detected else {
-                if let prefetchedFocused, let focusedElement {
-                    if detector.isTransientDialogCandidate(prefetchedFocused) {
-                        idleNegativeCache = nil
-                        return .transientCandidate
-                    }
-                    // Strictly non-poisoning cache rule: NEVER store explicit panel IDs, sheets,
-                    // dialogs, nil/small frames, or AX errors into `idleNegativeCache`.
-                    if detector.isSafeForIdleNegativeCache(prefetchedFocused, axError: focusedAttrsError) {
-                        idleNegativeCache = IdleNegativeCache(pid: app.pid, focusedWindow: focusedElement)
-                    } else {
-                        idleNegativeCache = nil
-                    }
-                } else {
-                    idleNegativeCache = nil
-                    if isCreationTrigger {
-                        return .transientCandidate
-                    }
-                }
+            if evaluation.sawAPIDisabled {
+                invalidateAccessibilityTrustCache()
+                idleNegativeCache = nil
                 return .none
             }
 
-            idleNegativeCache = nil
-            lastInspectionWindowListRaw = lazyRawWindowList
-            return .matched(info: detected.info, axElement: detected.node.element)
+            switch evaluation.outcome {
+            case .matched(let info, _):
+                idleNegativeCache = nil
+                lastInspectionWindowListRaw = lazyRawWindowList
+                return .matched(info: info, axElement: evaluation.detectedNode?.element)
+
+            case .transientCandidate:
+                idleNegativeCache = nil
+                return .transientCandidate
+
+            case .none:
+                if evaluation.shouldCacheNegative, let focusedElement = resolvedFocusedElement {
+                    idleNegativeCache = IdleNegativeCache(pid: app.pid, focusedWindow: focusedElement)
+                } else {
+                    idleNegativeCache = nil
+                }
+                return .none
+            }
         }
+    }
+
+    /// Pure probe coordinator shared between live `LiveAXNode` detection and deterministic `AXNodeSnapshot`
+    /// unit tests. When `AXWindowCreated` or `AXSheetCreated` delivers a transient/errored child sheet
+    /// (e.g. "New Folder" or "Replace?" inside an already-active Save panel), records
+    /// `sawTransientCandidate = true` and falls through to inspect `focusedWindow` instead of early-returning
+    /// `.transientCandidate` and falsely dismissing the active dialog.
+    internal static func evaluateCreationAndFocusedProbe<Node: AXInspectableNode>(
+        detector: DialogDetector,
+        appPID: pid_t,
+        appBundleID: String?,
+        appName: String?,
+        hasTriggerNotification: Bool,
+        isCreationTrigger: Bool,
+        isSheetTrigger: Bool,
+        fetchDirectCandidate: (() -> (node: Node?, error: AXError))?,
+        fetchFocusedWindow: () -> (node: Node?, error: AXError),
+        appNode: Node,
+        allowBackgroundWindowFallback: Bool,
+        primaryScreenHeight: CGFloat? = nil,
+        windowNumberResolver: ((pid_t, CGRect) -> CGWindowID?)? = nil,
+        powerboxResolver: ((pid_t, CGRect) -> Bool)? = nil
+    ) -> (outcome: DialogDetectionOutcome, detectedNode: Node?, shouldCacheNegative: Bool, sawAPIDisabled: Bool) {
+        var sawTransientCandidate = false
+
+        // 1. Direct-candidate fast path on `AXWindowCreated` / `AXSheetCreated`:
+        //    Inspect the newly created window/sheet in ONE batched AX IPC before `kAXFocusedWindow` updates.
+        //    If the new element is transiently small or errors with `.cannotComplete`, do NOT early-return:
+        //    fall through to `focusedWindow` so an already-active parent Open/Save dialog is never dismissed!
+        if isCreationTrigger, let fetchDirectCandidate {
+            let direct = fetchDirectCandidate()
+            if direct.error == .apiDisabled {
+                return (.none, nil, false, true)
+            }
+            if direct.error == .cannotComplete {
+                sawTransientCandidate = true
+            } else if direct.error == .success, let candNode = direct.node {
+                if let detected = detector.classifyDirectCandidate(
+                    candNode,
+                    appPID: appPID,
+                    appBundleID: appBundleID,
+                    appName: appName,
+                    primaryScreenHeight: primaryScreenHeight,
+                    windowNumberResolver: windowNumberResolver,
+                    powerboxResolver: powerboxResolver,
+                    probePowerbox: false,
+                    scanChildrenForSheets: isSheetTrigger
+                ) {
+                    return (.matched(info: detected.info, axElement: nil), detected.node, false, false)
+                }
+                if detector.isTransientDialogCandidate(candNode) {
+                    sawTransientCandidate = true
+                }
+            }
+        }
+
+        // 2. Inspect `kAXFocusedWindow` (and app fallback if needed).
+        let focused = fetchFocusedWindow()
+        if focused.error == .apiDisabled {
+            return (.none, nil, false, true)
+        }
+        if focused.error == .cannotComplete {
+            let outcome: DialogDetectionOutcome = (sawTransientCandidate || hasTriggerNotification)
+                ? .transientCandidate
+                : .none
+            return (outcome, nil, false, false)
+        }
+
+        let detected = detector.detectDialog(
+            inApp: appNode,
+            appPID: appPID,
+            appBundleID: appBundleID,
+            appName: appName,
+            primaryScreenHeight: primaryScreenHeight,
+            windowNumberResolver: windowNumberResolver,
+            powerboxResolver: powerboxResolver,
+            allowBackgroundWindowFallback: allowBackgroundWindowFallback,
+            prefetchedFocusedWindow: .some(focused.node),
+            probePowerbox: false,
+            scanChildrenForSheets: isSheetTrigger
+        )
+
+        guard let detected else {
+            if sawTransientCandidate {
+                return (.transientCandidate, nil, false, false)
+            }
+            if let focusedNode = focused.node {
+                if detector.isTransientDialogCandidate(focusedNode) {
+                    return (.transientCandidate, nil, false, false)
+                }
+                // Strictly non-poisoning cache rule: NEVER store explicit panel IDs, sheets,
+                // dialogs, nil/small frames, or AX errors into `idleNegativeCache`.
+                let safeToCache = detector.isSafeForIdleNegativeCache(focusedNode, axError: focused.error)
+                return (.none, nil, safeToCache, false)
+            }
+            return (isCreationTrigger ? .transientCandidate : .none, nil, false, false)
+        }
+
+        return (.matched(info: detected.info, axElement: nil), detected.node, false, false)
     }
 
     public func readActiveDialogFrame(for dialog: OpenSaveDialogInfo, axElement: AXUIElement?) -> CGRect? {
@@ -2124,6 +2211,15 @@ public final class DialogMonitor: DialogTracking {
             return .none
 
         case .transientCandidate:
+            // If a dialog owned by this frontmost host is ALREADY active and still visibly on-screen
+            // (e.g. momentary `.cannotComplete` while a child "New Folder"/"Replace?" sheet opens),
+            // preserve it rather than falsely firing `dialogDidDisappear`.
+            if let current = activeDialog,
+               activeDialogHostPID() == frontmost.pid,
+               !isIdleSafetyTick,
+               environment.isDialogWindowOnScreen(current) {
+                return .matched(info: current, axElement: activeDialogAXElement)
+            }
             if activeDialog == nil && !isIdleSafetyTick {
                 return .transientCandidate(pid: frontmost.pid)
             }

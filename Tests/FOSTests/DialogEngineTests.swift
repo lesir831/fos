@@ -1912,6 +1912,169 @@ final class DialogEngineTests: XCTestCase {
     }
 
     @MainActor
+    func testChildSheetCreationInsideActiveSavePanelFallsThroughInsteadOfDismissing() {
+        let detector = DialogDetector()
+
+        let activeSavePanel = AXNodeSnapshot(
+            role: "AXWindow",
+            subrole: "AXDialog",
+            identifier: "save-panel",
+            title: "存储",
+            axFrame: CGRect(x: 160, y: 140, width: 740, height: 480),
+            pid: 7700
+        )
+        let normalDocWindow = AXNodeSnapshot(
+            role: "AXWindow",
+            subrole: "AXStandardWindow",
+            title: "Document.txt",
+            axFrame: CGRect(x: 100, y: 100, width: 1000, height: 700),
+            pid: 7700
+        )
+        let appWithActiveSave = AXNodeSnapshot(
+            role: "AXApplication",
+            pid: 7700,
+            focusedWindow: activeSavePanel,
+            windows: [activeSavePanel, normalDocWindow]
+        )
+        let appWithNormalDoc = AXNodeSnapshot(
+            role: "AXApplication",
+            pid: 7700,
+            focusedWindow: normalDocWindow,
+            windows: [normalDocWindow]
+        )
+
+        // Animating child sheet ("New Folder" / "Replace file?") with size < 180x120.
+        let animatingChildSheet = AXNodeSnapshot(
+            role: "AXSheet",
+            subrole: "AXSheet",
+            title: "新建文件夹",
+            axFrame: CGRect(x: 240, y: 200, width: 320, height: 60),
+            pid: 7700
+        )
+
+        // Case A: Active save-panel is focused, and AXSheetCreated fires for an animating child sheet (<180x120).
+        // MUST fall through to `focusedWindow` and keep matching `save-panel` instead of returning `.transientCandidate`!
+        let evalAnimatingChild = LiveDialogMonitoringEnvironment.evaluateCreationAndFocusedProbe(
+            detector: detector,
+            appPID: 7700,
+            appBundleID: "com.apple.TextEdit",
+            appName: "TextEdit",
+            hasTriggerNotification: true,
+            isCreationTrigger: true,
+            isSheetTrigger: true,
+            fetchDirectCandidate: { (animatingChildSheet, .success) },
+            fetchFocusedWindow: { (activeSavePanel, .success) },
+            appNode: appWithActiveSave,
+            allowBackgroundWindowFallback: false,
+            primaryScreenHeight: 1000,
+            windowNumberResolver: { _, _ in 7701 }
+        )
+        if case .matched(let info, _) = evalAnimatingChild.outcome {
+            XCTAssertEqual(info.dialogKind, .save)
+            XCTAssertEqual(info.windowNumber, 7701)
+        } else {
+            XCTFail("Expected fallthrough match on active save-panel, got \(evalAnimatingChild.outcome)")
+        }
+        XCTAssertFalse(evalAnimatingChild.shouldCacheNegative)
+
+        // Case B: Active save-panel is focused, and AXWindowCreated direct candidate returns `.cannotComplete`.
+        // MUST fall through to `focusedWindow` and keep matching `save-panel`!
+        let evalDirectError = LiveDialogMonitoringEnvironment.evaluateCreationAndFocusedProbe(
+            detector: detector,
+            appPID: 7700,
+            appBundleID: "com.apple.TextEdit",
+            appName: "TextEdit",
+            hasTriggerNotification: true,
+            isCreationTrigger: true,
+            isSheetTrigger: false,
+            fetchDirectCandidate: { (nil, .cannotComplete) },
+            fetchFocusedWindow: { (activeSavePanel, .success) },
+            appNode: appWithActiveSave,
+            allowBackgroundWindowFallback: false,
+            primaryScreenHeight: 1000,
+            windowNumberResolver: { _, _ in 7701 }
+        )
+        if case .matched(let info, _) = evalDirectError.outcome {
+            XCTAssertEqual(info.dialogKind, .save)
+            XCTAssertEqual(info.windowNumber, 7701)
+        } else {
+            XCTFail("Expected fallthrough match on active save-panel when direct candidate hits .cannotComplete")
+        }
+
+        // Case C: No dialog active (normal AXStandardWindow focused), and AXSheetCreated fires for an animating sheet.
+        // Fallthrough finds no dialog -> MUST STILL return `.transientCandidate` (fast-retry burst) and NOT poison cache!
+        let evalOpeningSheet = LiveDialogMonitoringEnvironment.evaluateCreationAndFocusedProbe(
+            detector: detector,
+            appPID: 7700,
+            appBundleID: "com.apple.TextEdit",
+            appName: "TextEdit",
+            hasTriggerNotification: true,
+            isCreationTrigger: true,
+            isSheetTrigger: true,
+            fetchDirectCandidate: { (animatingChildSheet, .success) },
+            fetchFocusedWindow: { (normalDocWindow, .success) },
+            appNode: appWithNormalDoc,
+            allowBackgroundWindowFallback: false,
+            primaryScreenHeight: 1000
+        )
+        if case .transientCandidate = evalOpeningSheet.outcome {
+            // expected
+        } else {
+            XCTFail("Expected .transientCandidate for newly opening animating sheet, got \(evalOpeningSheet.outcome)")
+        }
+        XCTAssertFalse(evalOpeningSheet.shouldCacheNegative, "Must never poison idleNegativeCache on transient child sheet")
+
+        // Case D: End-to-end DialogMonitor guard — even if a transient `.cannotComplete` occurs while
+        // `activeDialog` is still visibly on screen, DialogMonitor preserves it without false dismissal;
+        // once it actually leaves screen (`isDialogWindowOnScreen == false`), it dismisses immediately.
+        let env = MockDialogMonitoringEnvironment(ownPID: 9999)
+        let textEdit = RunningAppSnapshot(pid: 7700, bundleIdentifier: "com.apple.TextEdit", localizedName: "TextEdit")
+        env.registerApp(textEdit)
+        env.frontmostApp = textEdit
+
+        let saveDialog = OpenSaveDialogInfo(
+            pid: 7700,
+            hostAppPID: 7700,
+            appBundleID: "com.apple.TextEdit",
+            appName: "TextEdit",
+            dialogKind: .save,
+            frame: CGRect(x: 160, y: 380, width: 740, height: 480),
+            windowNumber: 7701,
+            title: "存储",
+            isPowerboxPanel: true
+        )
+        env.dialogsByPID[7700] = saveDialog
+
+        let monitor = DialogMonitor(environment: env, idlePollInterval: 2.0, activePollInterval: 0.12)
+        let delegate = RecordingDialogTrackingDelegate()
+        monitor.delegate = delegate
+
+        monitor.start()
+        XCTAssertEqual(monitor.activeDialog, saveDialog)
+        XCTAssertEqual(delegate.appeared, [saveDialog])
+
+        // Transient AX blip while Save panel is still visibly on screen -> MUST NOT dismiss!
+        env.probeOutcomesByPID[7700] = [.transientCandidate]
+        env.dialogWindowOnScreen = true
+        env.simulateAXNotificationEvents([
+            DialogAXNotificationEvent(pid: 7700, notification: AXNotificationName.sheetCreated, element: nil)
+        ])
+        XCTAssertEqual(monitor.activeDialog, saveDialog, "Active save dialog must stay tracked on child sheet / transient AX blip")
+        XCTAssertTrue(delegate.disappeared.isEmpty)
+
+        // If the dialog genuinely disappeared off-screen during a transient event -> dismisses immediately.
+        env.probeOutcomesByPID[7700] = [.transientCandidate]
+        env.dialogWindowOnScreen = false
+        env.simulateAXNotificationEvents([
+            DialogAXNotificationEvent(pid: 7700, notification: AXNotificationName.sheetCreated, element: nil)
+        ])
+        XCTAssertNil(monitor.activeDialog)
+        XCTAssertEqual(delegate.disappeared, [saveDialog])
+
+        monitor.stop()
+    }
+
+    @MainActor
     func testFloatingBarPanelWindowLevelAndSpaceBehavior() {
         _ = NSApplication.shared
         let panel = FloatingBarPanel()
