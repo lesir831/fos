@@ -1,7 +1,15 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import Foundation
+
+public extension Notification.Name {
+    /// Posted immediately when `FileManagerAXWatcher` observes a window/navigation AX event
+    /// from an enabled file manager (prior to debounce completion) so `ProviderAggregator`
+    /// can mark that provider dirty with zero delay.
+    static let fosFileManagerActivityDidOccur = Notification.Name("net.lesir.fos.fileManagerActivityDidOccur")
+}
 
 // MARK: - Wire Format
 
@@ -47,17 +55,41 @@ public extension ApplicationQuerying {
     }
 }
 
-/// Production `ApplicationQuerying` backed by `NSWorkspace` and `NSRunningApplication`.
-public struct SystemApplicationQuery: ApplicationQuerying {
-    public static let shared = SystemApplicationQuery()
+/// Event-driven, lock-protected cache (< 1 KB resident) of running and installed macOS applications.
+///
+/// Maintained via `NSWorkspace.didLaunchApplicationNotification`, `didTerminateApplicationNotification`,
+/// and wake notifications so hot paths (`ProviderAggregator.cachedEntriesSnapshot`, `isRunning`,
+/// `providerStatuses`) execute in < 0.01ms with zero `NSRunningApplication` / LaunchServices IPCs.
+public final class RunningAppStateCache: @unchecked Sendable {
+    public static let shared = RunningAppStateCache()
+    public static let defaultInstalledCacheTTL: TimeInterval = 60.0
 
-    public init() {}
+    public typealias InstalledLookup = @Sendable (String) -> Bool
+    public typealias RunningLookup = @Sendable (String) -> [RunningAppInstance]
+    public typealias PIDAliveChecker = @Sendable (pid_t) -> Bool
 
-    public func isInstalled(bundleIdentifier: String) -> Bool {
+    private struct InstalledEntry {
+        let isInstalled: Bool
+        let cachedAtUptime: TimeInterval
+    }
+
+    private let lock = NSLock()
+    private let installedLookup: InstalledLookup
+    private let runningLookup: RunningLookup
+    private let pidAliveCheck: PIDAliveChecker
+    private let installedCacheTTL: TimeInterval
+    private let uptimeProvider: @Sendable () -> TimeInterval
+    private let workspaceNotificationCenter: NotificationCenter?
+
+    private var installedByBundleKey: [String: InstalledEntry] = [:]
+    private var runningByBundleKey: [String: [RunningAppInstance]] = [:]
+    private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
+
+    public static func systemInstalledLookup(_ bundleIdentifier: String) -> Bool {
         NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) != nil
     }
 
-    public func runningInstances(bundleIdentifier: String) -> [RunningAppInstance] {
+    public static func systemRunningLookup(_ bundleIdentifier: String) -> [RunningAppInstance] {
         NSRunningApplication
             .runningApplications(withBundleIdentifier: bundleIdentifier)
             .filter { !$0.isTerminated }
@@ -67,6 +99,209 @@ public struct SystemApplicationQuery: ApplicationQuerying {
                     processIdentifier: $0.processIdentifier
                 )
             }
+    }
+
+    public static func systemPIDAliveCheck(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        if Darwin.kill(pid, 0) == 0 {
+            return true
+        }
+        // EPERM means the process exists (owned by another user/sandbox); only ESRCH confirms exit.
+        return errno != ESRCH
+    }
+
+    public init(
+        installedLookup: @escaping InstalledLookup = RunningAppStateCache.systemInstalledLookup,
+        runningLookup: @escaping RunningLookup = RunningAppStateCache.systemRunningLookup,
+        pidAliveCheck: @escaping PIDAliveChecker = RunningAppStateCache.systemPIDAliveCheck,
+        installedCacheTTL: TimeInterval = RunningAppStateCache.defaultInstalledCacheTTL,
+        uptimeProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        workspaceNotificationCenter: NotificationCenter? = NSWorkspace.shared.notificationCenter
+    ) {
+        self.installedLookup = installedLookup
+        self.runningLookup = runningLookup
+        self.pidAliveCheck = pidAliveCheck
+        self.installedCacheTTL = max(0, installedCacheTTL)
+        self.uptimeProvider = uptimeProvider
+        self.workspaceNotificationCenter = workspaceNotificationCenter
+
+        if let workspaceCenter = workspaceNotificationCenter {
+            let launchToken = workspaceCenter.addObserver(
+                forName: NSWorkspace.didLaunchApplicationNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] notification in
+                guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      let bundleID = app.bundleIdentifier, !bundleID.isEmpty else {
+                    return
+                }
+                self?.recordApplicationLaunched(bundleIdentifier: bundleID, processIdentifier: app.processIdentifier)
+            }
+            let terminateToken = workspaceCenter.addObserver(
+                forName: NSWorkspace.didTerminateApplicationNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] notification in
+                guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      let bundleID = app.bundleIdentifier, !bundleID.isEmpty else {
+                    return
+                }
+                self?.recordApplicationTerminated(bundleIdentifier: bundleID, processIdentifier: app.processIdentifier)
+            }
+            let wakeToken = workspaceCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.invalidateAll()
+            }
+            let screenWakeToken = workspaceCenter.addObserver(
+                forName: NSWorkspace.screensDidWakeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.invalidateAll()
+            }
+            self.observers = [launchToken, terminateToken, wakeToken, screenWakeToken]
+        }
+    }
+
+    deinit {
+        if let workspaceCenter = workspaceNotificationCenter {
+            for token in observers {
+                workspaceCenter.removeObserver(token)
+            }
+        }
+    }
+
+    public func isInstalled(bundleIdentifier: String) -> Bool {
+        let key = bundleIdentifier.lowercased()
+        let now = uptimeProvider()
+
+        if installedCacheTTL > 0,
+           let cached: Bool = lock.withLock({
+               guard let entry = installedByBundleKey[key],
+                     (now - entry.cachedAtUptime) < installedCacheTTL else {
+                   return nil
+               }
+               return entry.isInstalled
+           }) {
+            return cached
+        }
+
+        let resolved = installedLookup(bundleIdentifier)
+        lock.withLock {
+            installedByBundleKey[key] = InstalledEntry(isInstalled: resolved, cachedAtUptime: now)
+        }
+        return resolved
+    }
+
+    public func runningInstances(bundleIdentifier: String) -> [RunningAppInstance] {
+        let key = bundleIdentifier.lowercased()
+
+        if let cached: [RunningAppInstance] = lock.withLock({ runningByBundleKey[key] }) {
+            if cached.isEmpty {
+                return []
+            }
+            var alive: [RunningAppInstance] = []
+            alive.reserveCapacity(cached.count)
+            var pruned = false
+            for instance in cached {
+                if pidAliveCheck(instance.processIdentifier) {
+                    alive.append(instance)
+                } else {
+                    pruned = true
+                }
+            }
+            if pruned {
+                lock.withLock {
+                    if let current = runningByBundleKey[key] {
+                        runningByBundleKey[key] = current.filter { inst in
+                            alive.contains(where: { $0.processIdentifier == inst.processIdentifier }) ||
+                                !cached.contains(where: { $0.processIdentifier == inst.processIdentifier })
+                        }
+                    }
+                }
+            }
+            return alive
+        }
+
+        let seeded = runningLookup(bundleIdentifier)
+        lock.withLock {
+            // Merge rather than blindly overwrite in case a launch notification raced during seeding.
+            if var existing = runningByBundleKey[key] {
+                for inst in seeded where !existing.contains(where: { $0.processIdentifier == inst.processIdentifier }) {
+                    existing.append(inst)
+                }
+                runningByBundleKey[key] = existing
+            } else {
+                runningByBundleKey[key] = seeded
+            }
+        }
+        return seeded
+    }
+
+    public func recordApplicationLaunched(bundleIdentifier: String, processIdentifier: pid_t) {
+        let key = bundleIdentifier.lowercased()
+        let now = uptimeProvider()
+        let instance = RunningAppInstance(bundleIdentifier: bundleIdentifier, processIdentifier: processIdentifier)
+
+        lock.withLock {
+            installedByBundleKey[key] = InstalledEntry(isInstalled: true, cachedAtUptime: now)
+            if var list = runningByBundleKey[key] {
+                if !list.contains(where: { $0.processIdentifier == processIdentifier }) {
+                    list.append(instance)
+                    runningByBundleKey[key] = list
+                }
+            }
+        }
+    }
+
+    public func recordApplicationTerminated(bundleIdentifier: String, processIdentifier: pid_t) {
+        let key = bundleIdentifier.lowercased()
+        lock.withLock {
+            guard var list = runningByBundleKey[key] else { return }
+            if processIdentifier > 0 {
+                list.removeAll { $0.processIdentifier == processIdentifier }
+            } else {
+                list.removeAll()
+            }
+            runningByBundleKey[key] = list
+        }
+    }
+
+    public func invalidate(bundleIdentifier: String) {
+        let key = bundleIdentifier.lowercased()
+        lock.withLock {
+            runningByBundleKey.removeValue(forKey: key)
+            installedByBundleKey.removeValue(forKey: key)
+        }
+    }
+
+    public func invalidateAll() {
+        lock.withLock {
+            runningByBundleKey.removeAll(keepingCapacity: true)
+            installedByBundleKey.removeAll(keepingCapacity: true)
+        }
+    }
+}
+
+/// Production `ApplicationQuerying` backed by `RunningAppStateCache` (zero-IPC hot path).
+public struct SystemApplicationQuery: ApplicationQuerying {
+    public static let shared = SystemApplicationQuery()
+
+    private let stateCache: RunningAppStateCache
+
+    public init(stateCache: RunningAppStateCache = .shared) {
+        self.stateCache = stateCache
+    }
+
+    public func isInstalled(bundleIdentifier: String) -> Bool {
+        stateCache.isInstalled(bundleIdentifier: bundleIdentifier)
+    }
+
+    public func runningInstances(bundleIdentifier: String) -> [RunningAppInstance] {
+        stateCache.runningInstances(bundleIdentifier: bundleIdentifier)
     }
 }
 
@@ -350,6 +585,9 @@ public struct SystemAXFolderReader: AXFolderReading {
         private let ttlSeconds: TimeInterval = 5.0
         private nonisolated(unsafe) var lockObserver: NSObjectProtocol?
         private nonisolated(unsafe) var unlockObserver: NSObjectProtocol?
+        private nonisolated(unsafe) var wakeObserver: NSObjectProtocol?
+        private nonisolated(unsafe) var screenWakeObserver: NSObjectProtocol?
+        private nonisolated(unsafe) var sessionActiveObserver: NSObjectProtocol?
 
         private init() {
             let dnc = DistributedNotificationCenter.default()
@@ -367,6 +605,28 @@ public struct SystemAXFolderReader: AXFolderReading {
             ) { [weak self] _ in
                 self?.setLocked(false)
             }
+            let wsCenter = NSWorkspace.shared.notificationCenter
+            let clearCache: @Sendable (Notification) -> Void = { [weak self] _ in
+                self?.invalidate()
+            }
+            wakeObserver = wsCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: nil,
+                using: clearCache
+            )
+            screenWakeObserver = wsCenter.addObserver(
+                forName: NSWorkspace.screensDidWakeNotification,
+                object: nil,
+                queue: nil,
+                using: clearCache
+            )
+            sessionActiveObserver = wsCenter.addObserver(
+                forName: NSWorkspace.sessionDidBecomeActiveNotification,
+                object: nil,
+                queue: nil,
+                using: clearCache
+            )
         }
 
         private func setLocked(_ locked: Bool) {
@@ -374,6 +634,13 @@ public struct SystemAXFolderReader: AXFolderReading {
             lock.withLock {
                 cachedLocked = locked
                 lastQueryUptime = now
+            }
+        }
+
+        func invalidate() {
+            lock.withLock {
+                cachedLocked = nil
+                lastQueryUptime = 0
             }
         }
 
@@ -615,16 +882,20 @@ public struct SystemAXFolderReader: AXFolderReading {
 
             // Fast targeted extraction for QSpace / split-pane breadcrumb button bars
             // (e.g. ["Macintosh HD", "用户", "lesir", "下载"] -> "/Users/lesir/Downloads").
-            for breadcrumbPath in scanBreadcrumbBarPaths(in: window) {
+            let breadcrumbPaths = scanBreadcrumbBarPaths(in: window)
+            for breadcrumbPath in breadcrumbPaths {
                 if seen.insert(breadcrumbPath).inserted {
                     results.append((breadcrumbPath, results.isEmpty))
                 }
             }
 
-            // Bounded BFS across window descendants for path-bar / URL / text elements
-            for location in scanPathCandidates(in: window) {
-                if seen.insert(location).inserted {
-                    results.append((location, results.isEmpty))
+            // Guard: skip the expensive 220-node descendant BFS (`scanPathCandidates`) whenever
+            // targeted breadcrumb bar extraction already discovered valid pane paths.
+            if breadcrumbPaths.isEmpty {
+                for location in scanPathCandidates(in: window) {
+                    if seen.insert(location).inserted {
+                        results.append((location, results.isEmpty))
+                    }
                 }
             }
 
@@ -1353,6 +1624,7 @@ private final class WatchedFileManagerObserver {
 public final class FileManagerAXWatcher {
     public static let defaultDebounceInterval: TimeInterval = 0.35
     public static let defaultMinimumRefreshInterval: TimeInterval = 1.0
+    public nonisolated static let activityKindUserInfoKey = "fileManagerKind"
 
     /// Low-frequency window/navigation AX notifications observed on watched file managers.
     public static let watchedNotifications: [String] = [
@@ -1367,22 +1639,54 @@ public final class FileManagerAXWatcher {
 
     private let appQuery: any ApplicationQuerying
     private let uptimeProvider: () -> TimeInterval
+    private let screenLockChecker: () -> Bool
+    private let notificationCenter: NotificationCenter
+    private let workspaceNotificationCenter: NotificationCenter?
+    private let distributedNotificationCenter: NotificationCenter?
     private var observersByPID: [pid_t: WatchedFileManagerObserver] = [:]
+    private var kindByPID: [pid_t: FileManagerKind] = [:]
+    private var lastSyncedEnabledKinds: Set<FileManagerKind>?
+    private var lastSyncedAccessibilityTrusted: Bool = false
     private var debounceWorkItem: DispatchWorkItem?
     private var lastFiredUptime: TimeInterval = -.infinity
     private var onChangeHandler: (@MainActor () -> Void)?
     private var shouldHandleEventHandler: (@MainActor (pid_t) -> Bool)?
+    private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var distributedObservers: [NSObjectProtocol] = []
 
     public init(
         appQuery: any ApplicationQuerying = SystemApplicationQuery.shared,
         debounceInterval: TimeInterval = FileManagerAXWatcher.defaultDebounceInterval,
         minimumRefreshInterval: TimeInterval = FileManagerAXWatcher.defaultMinimumRefreshInterval,
-        uptimeProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        uptimeProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        screenLockChecker: @escaping () -> Bool = { SystemAXFolderReader.isScreenLocked() },
+        notificationCenter: NotificationCenter = .default,
+        workspaceNotificationCenter: NotificationCenter? = NSWorkspace.shared.notificationCenter,
+        distributedNotificationCenter: NotificationCenter? = DistributedNotificationCenter.default()
     ) {
         self.appQuery = appQuery
         self.debounceInterval = max(0.05, debounceInterval)
         self.minimumRefreshInterval = max(0, minimumRefreshInterval)
         self.uptimeProvider = uptimeProvider
+        self.screenLockChecker = screenLockChecker
+        self.notificationCenter = notificationCenter
+        self.workspaceNotificationCenter = workspaceNotificationCenter
+        self.distributedNotificationCenter = distributedNotificationCenter
+
+        installUnlockResyncObservers()
+    }
+
+    deinit {
+        if let wsCenter = workspaceNotificationCenter {
+            for token in workspaceObservers {
+                wsCenter.removeObserver(token)
+            }
+        }
+        if let dnc = distributedNotificationCenter {
+            for token in distributedObservers {
+                dnc.removeObserver(token)
+            }
+        }
     }
 
     public var watchedPIDs: Set<pid_t> {
@@ -1390,6 +1694,7 @@ public final class FileManagerAXWatcher {
     }
 
     /// Synchronizes `AXObserver` registrations with the currently running enabled file managers.
+    /// Automatically re-attaches observers cleanly once the screen unlocks after a lock-time teardown.
     public func syncWatchedApplications(
         enabledKinds: Set<FileManagerKind>,
         isAccessibilityTrusted: Bool,
@@ -1398,20 +1703,25 @@ public final class FileManagerAXWatcher {
     ) {
         self.onChangeHandler = onChange
         self.shouldHandleEventHandler = shouldHandleEvent
+        self.lastSyncedEnabledKinds = enabledKinds
+        self.lastSyncedAccessibilityTrusted = isAccessibilityTrusted
 
-        guard isAccessibilityTrusted, !SystemAXFolderReader.isScreenLocked() else {
+        guard isAccessibilityTrusted, !screenLockChecker() else {
             removeAllObservers()
             return
         }
 
         var desiredPIDs: Set<pid_t> = []
+        var desiredKindsByPID: [pid_t: FileManagerKind] = [:]
         for kind in FileManagerKind.fileManagerApps where enabledKinds.contains(kind) {
             for bundleID in kind.bundleIdentifiers {
                 for instance in appQuery.runningInstances(bundleIdentifier: bundleID) {
                     desiredPIDs.insert(instance.processIdentifier)
+                    desiredKindsByPID[instance.processIdentifier] = kind
                 }
             }
         }
+        kindByPID = desiredKindsByPID
 
         // Remove observers for terminated or disabled apps
         for existingPID in Array(observersByPID.keys) where !desiredPIDs.contains(existingPID) {
@@ -1419,7 +1729,7 @@ public final class FileManagerAXWatcher {
             observersByPID.removeValue(forKey: existingPID)
         }
 
-        // Attach observers for newly discovered PIDs
+        // Attach observers for newly discovered PIDs (or PIDs detached while screen was locked)
         for pid in desiredPIDs where observersByPID[pid] == nil {
             if let observer = WatchedFileManagerObserver(
                 pid: pid,
@@ -1438,6 +1748,9 @@ public final class FileManagerAXWatcher {
         debounceWorkItem = nil
         onChangeHandler = nil
         shouldHandleEventHandler = nil
+        lastSyncedEnabledKinds = nil
+        lastSyncedAccessibilityTrusted = false
+        kindByPID.removeAll()
         removeAllObservers()
     }
 
@@ -1446,7 +1759,62 @@ public final class FileManagerAXWatcher {
         if let filter = shouldHandleEventHandler, !filter(pid) {
             return
         }
+        var userInfo: [AnyHashable: Any] = ["pid": pid]
+        if let kind = kindByPID[pid] {
+            userInfo[Self.activityKindUserInfoKey] = kind.rawValue
+        }
+        notificationCenter.post(
+            name: .fosFileManagerActivityDidOccur,
+            object: nil,
+            userInfo: userInfo
+        )
         scheduleDebouncedChange()
+    }
+
+    private func installUnlockResyncObservers() {
+        let resyncHandler: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let enabledKinds = self.lastSyncedEnabledKinds,
+                      let onChange = self.onChangeHandler else {
+                    return
+                }
+                self.syncWatchedApplications(
+                    enabledKinds: enabledKinds,
+                    isAccessibilityTrusted: self.lastSyncedAccessibilityTrusted,
+                    shouldHandleEvent: self.shouldHandleEventHandler,
+                    onChange: onChange
+                )
+            }
+        }
+
+        if let wsCenter = workspaceNotificationCenter {
+            workspaceObservers = [
+                wsCenter.addObserver(
+                    forName: NSWorkspace.didWakeNotification,
+                    object: nil,
+                    queue: .main,
+                    using: resyncHandler
+                ),
+                wsCenter.addObserver(
+                    forName: NSWorkspace.screensDidWakeNotification,
+                    object: nil,
+                    queue: .main,
+                    using: resyncHandler
+                )
+            ]
+        }
+
+        if let dnc = distributedNotificationCenter {
+            distributedObservers = [
+                dnc.addObserver(
+                    forName: Notification.Name("com.apple.screenIsUnlocked"),
+                    object: nil,
+                    queue: .main,
+                    using: resyncHandler
+                )
+            ]
+        }
     }
 
     private func removeAllObservers() {

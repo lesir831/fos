@@ -93,34 +93,40 @@ public struct QSpaceProvider: FileManagerProvider {
         instances: [RunningAppInstance]
     ) async -> [FolderEntry] {
         do {
-            let entries: [FolderEntry]
             if let directAEClient {
-                let records = try await directAEClient.queryQSpaceFolders(
+                let result = try await directAEClient.queryQSpaceFoldersResult(
                     bundleIdentifier: bundleID,
                     timeout: timeout
                 )
-                entries = Self.parseDirectRecords(
-                    records,
-                    bundleIdentifier: bundleID,
-                    fileSystem: fileSystem
-                )
-            } else {
-                let output = try await executor.execute(
-                    source: Self.appleScriptSource(forBundleIdentifier: bundleID),
-                    targetBundleIdentifier: bundleID,
-                    timeout: timeout
-                )
-                entries = Self.parseAppleScriptOutput(
-                    output,
-                    bundleIdentifier: bundleID,
-                    fileSystem: fileSystem
-                )
+                switch result {
+                case .confirmedEmpty:
+                    return []
+                case .records(let records):
+                    // Even if all returned URLs were remote (`sftp://`/`smb://`) and filtered out,
+                    // DirectAE succeeded definitively — never trigger 220-node AX traversal.
+                    return Self.parseDirectRecords(
+                        records,
+                        bundleIdentifier: bundleID,
+                        fileSystem: fileSystem
+                    )
+                }
             }
+
+            let output = try await executor.execute(
+                source: Self.appleScriptSource(forBundleIdentifier: bundleID),
+                targetBundleIdentifier: bundleID,
+                timeout: timeout
+            )
+            let entries = Self.parseAppleScriptOutput(
+                output,
+                bundleIdentifier: bundleID,
+                fileSystem: fileSystem
+            )
             if !entries.isEmpty {
                 return entries
             }
-            // Safety net: if AppleEvents returned 0 usable folders while QSpace is running,
-            // fall back to fast zero-TCC AXUIElement inspection.
+            // Safety net for legacy AppleScript path: if AppleScript returned 0 usable folders
+            // while QSpace is running, fall back to zero-TCC AXUIElement inspection.
             return fetchViaAccessibility(bundleID: bundleID, instances: instances)
         } catch is CancellationError {
             FOSLogger.providers.debug("QSpace (\(bundleID)) fetch cancelled")

@@ -1,3 +1,5 @@
+import AppKit
+import CoreServices
 import Foundation
 import XCTest
 @testable import FOS
@@ -2231,5 +2233,773 @@ final class ProvidersTests: XCTestCase {
         }
         try? await Task.sleep(nanoseconds: 120_000_000)
         XCTAssertEqual(callbackCount, 1, "Rapid AX bursts must coalesce into a single debounced refresh")
+    }
+
+    // MARK: - Phase 2 Performance, Coalescing, Dirty/TTL, TCC & RunningAppStateCache Tests
+
+    func testRunningAppStateCacheZeroIPCHotPathAndLifecycleUpdates() async {
+        final class MutableLookupState: @unchecked Sendable {
+            private let lock = NSLock()
+            var installedLookups = 0
+            var runningLookups = 0
+            var installed: Set<String> = [FinderProvider.bundleIdentifier]
+            var running: [String: [RunningAppInstance]] = [
+                FinderProvider.bundleIdentifier: [RunningAppInstance(bundleIdentifier: FinderProvider.bundleIdentifier, processIdentifier: 4100)]
+            ]
+            var alivePIDs: Set<pid_t> = [4100, 4200]
+            var uptime: TimeInterval = 100.0
+
+            func isInstalled(_ id: String) -> Bool {
+                lock.withLock {
+                    installedLookups += 1
+                    return installed.contains(id)
+                }
+            }
+
+            func runningInstances(_ id: String) -> [RunningAppInstance] {
+                lock.withLock {
+                    runningLookups += 1
+                    return running[id] ?? []
+                }
+            }
+
+            func isAlive(_ pid: pid_t) -> Bool {
+                lock.withLock { alivePIDs.contains(pid) }
+            }
+
+            func nowUptime() -> TimeInterval {
+                lock.withLock { uptime }
+            }
+
+            func setDead(_ pid: pid_t) {
+                lock.withLock { _ = alivePIDs.remove(pid) }
+            }
+
+            func setRunning(_ id: String, _ instances: [RunningAppInstance]) {
+                lock.withLock { running[id] = instances }
+            }
+
+            func counts() -> (installed: Int, running: Int) {
+                lock.withLock { (installedLookups, runningLookups) }
+            }
+        }
+
+        let state = MutableLookupState()
+        let wsCenter = NotificationCenter()
+        let cache = RunningAppStateCache(
+            installedLookup: { state.isInstalled($0) },
+            runningLookup: { state.runningInstances($0) },
+            pidAliveCheck: { state.isAlive($0) },
+            installedCacheTTL: 60.0,
+            uptimeProvider: { state.nowUptime() },
+            workspaceNotificationCenter: wsCenter
+        )
+        let query = SystemApplicationQuery(stateCache: cache)
+
+        // 1. First query seeds cache once
+        XCTAssertTrue(query.isInstalled(bundleIdentifier: FinderProvider.bundleIdentifier))
+        XCTAssertTrue(query.isRunning(bundleIdentifier: FinderProvider.bundleIdentifier))
+        XCTAssertFalse(query.isRunning(bundleIdentifier: QSpaceProvider.proBundleIdentifier))
+        let afterSeed = state.counts()
+        XCTAssertEqual(afterSeed.installed, 1)
+        XCTAssertEqual(afterSeed.running, 2)
+
+        // 2. Repeated hot-path queries make ZERO live lookups and stay well under 0.15ms per call
+        let t0 = CFAbsoluteTimeGetCurrent()
+        for _ in 0..<200 {
+            _ = query.isRunning(bundleIdentifier: FinderProvider.bundleIdentifier)
+            _ = query.isRunning(bundleIdentifier: QSpaceProvider.proBundleIdentifier)
+            _ = query.isInstalled(bundleIdentifier: FinderProvider.bundleIdentifier)
+        }
+        let avgMs = ((CFAbsoluteTimeGetCurrent() - t0) * 1000.0) / 200.0
+        XCTAssertLessThan(avgMs, 0.15, "Zero-IPC RunningAppStateCache hot path must stay < 0.15ms")
+        let afterHotLoop = state.counts()
+        XCTAssertEqual(afterHotLoop.installed, 1, "Installed lookup must stay cached")
+        XCTAssertEqual(afterHotLoop.running, 2, "Running lookup must stay cached with 0 IPCs")
+
+        // 3. App launch updates cache immediately without extra live lookups
+        cache.recordApplicationLaunched(bundleIdentifier: QSpaceProvider.proBundleIdentifier, processIdentifier: 4200)
+        XCTAssertTrue(query.isInstalled(bundleIdentifier: QSpaceProvider.proBundleIdentifier))
+        XCTAssertEqual(query.runningInstances(bundleIdentifier: QSpaceProvider.proBundleIdentifier).map(\.processIdentifier), [4200])
+        XCTAssertEqual(state.counts().running, 2)
+
+        // 4. Dead PID is pruned immediately via pidAliveCheck even before terminate notification
+        state.setDead(4200)
+        XCTAssertFalse(query.isRunning(bundleIdentifier: QSpaceProvider.proBundleIdentifier))
+
+        // 5. Explicit terminate removes running PID cleanly
+        cache.recordApplicationTerminated(bundleIdentifier: FinderProvider.bundleIdentifier, processIdentifier: 4100)
+        XCTAssertFalse(query.isRunning(bundleIdentifier: FinderProvider.bundleIdentifier))
+        XCTAssertEqual(state.counts().running, 2)
+
+        // 6. System wake invalidates cache so next lookup reconciles fresh live state
+        state.setRunning(FinderProvider.bundleIdentifier, [RunningAppInstance(bundleIdentifier: FinderProvider.bundleIdentifier, processIdentifier: 4100)])
+        wsCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertTrue(query.isRunning(bundleIdentifier: FinderProvider.bundleIdentifier))
+        XCTAssertEqual(state.counts().running, 3)
+    }
+
+    func testDirectAppleEventClientPerBundleSerializationParallelCrossBundleAndCancellation() async throws {
+        final class TransportSpy: @unchecked Sendable {
+            private let lock = NSLock()
+            private var inFlightByBundle: [String: Int] = [:]
+            private var maxInFlightByBundle: [String: Int] = [:]
+            private var totalInFlight = 0
+            private var maxTotalInFlight = 0
+            private var callCountByBundle: [String: Int] = [:]
+            private var finderEmptyMode: Bool = false
+            private var cancelAfterFirstQSpaceAE: (@Sendable () -> Void)?
+
+            func setFinderEmptyMode(_ empty: Bool) {
+                lock.withLock { finderEmptyMode = empty }
+            }
+
+            func setCancelAfterFirstQSpaceAE(_ handler: (@Sendable () -> Void)?) {
+                lock.withLock { cancelAfterFirstQSpaceAE = handler }
+            }
+
+            func resetCounts() {
+                lock.withLock {
+                    callCountByBundle.removeAll()
+                    maxInFlightByBundle.removeAll()
+                    maxTotalInFlight = 0
+                }
+            }
+
+            func snapshot() -> (
+                maxPerBundle: [String: Int],
+                maxTotal: Int,
+                callsByBundle: [String: Int]
+            ) {
+                lock.withLock { (maxInFlightByBundle, maxTotalInFlight, callCountByBundle) }
+            }
+
+            func handle(event: NSAppleEventDescriptor, bundleID: String, sleepUs: UInt32) -> DirectAppleEventClient.SendOutcome {
+                let (callNum, emptyFinder, cancelHook): (Int, Bool, (@Sendable () -> Void)?) = lock.withLock {
+                    let count = (inFlightByBundle[bundleID] ?? 0) + 1
+                    inFlightByBundle[bundleID] = count
+                    maxInFlightByBundle[bundleID] = max(maxInFlightByBundle[bundleID] ?? 0, count)
+                    totalInFlight += 1
+                    maxTotalInFlight = max(maxTotalInFlight, totalInFlight)
+                    let seq = (callCountByBundle[bundleID] ?? 0) + 1
+                    callCountByBundle[bundleID] = seq
+                    return (seq, finderEmptyMode, cancelAfterFirstQSpaceAE)
+                }
+
+                if sleepUs > 0 {
+                    usleep(sleepUs)
+                }
+
+                defer {
+                    lock.withLock {
+                        inFlightByBundle[bundleID] = max(0, (inFlightByBundle[bundleID] ?? 1) - 1)
+                        totalInFlight = max(0, totalInFlight - 1)
+                    }
+                }
+
+                if bundleID == FinderProvider.bundleIdentifier {
+                    if emptyFinder {
+                        return .aeError(Int(errAENoSuchObject), "")
+                    }
+                    let list = NSAppleEventDescriptor.list()
+                    list.insert(NSAppleEventDescriptor(string: "file:///Users/lesir/code/fos/"), at: 1)
+                    list.insert(NSAppleEventDescriptor(string: "file:///Users/lesir/Desktop/"), at: 2)
+                    return .descriptor(list)
+                }
+
+                if bundleID == QSpaceProvider.proBundleIdentifier {
+                    if callNum == 1 {
+                        cancelHook?()
+                        if cancelHook != nil {
+                            usleep(25_000)
+                        }
+                    }
+                    let mod = ((callNum - 1) % 3) + 1
+                    if mod == 1 {
+                        // AE #1: PanE.RtIt.UlSr -> [[paneA, paneB]]
+                        let outer = NSAppleEventDescriptor.list()
+                        let win1 = NSAppleEventDescriptor.list()
+                        win1.insert(NSAppleEventDescriptor(string: "file:///Users/lesir/Alpha/"), at: 1)
+                        win1.insert(NSAppleEventDescriptor(string: "file:///Users/lesir/ActivePane/"), at: 2)
+                        outer.insert(win1, at: 1)
+                        return .descriptor(outer)
+                    } else if mod == 2 {
+                        // AE #2: AtPn.RtIt.UlSr -> [activePaneURL]
+                        let apList = NSAppleEventDescriptor.list()
+                        apList.insert(NSAppleEventDescriptor(string: "file:///Users/lesir/ActivePane/"), at: 1)
+                        return .descriptor(apList)
+                    } else {
+                        // AE #3: QsTb.RtIt.UlSr -> [[[paneATab], [paneBTab]]]
+                        let outer = NSAppleEventDescriptor.list()
+                        let win1 = NSAppleEventDescriptor.list()
+                        let p1Tabs = NSAppleEventDescriptor.list()
+                        p1Tabs.insert(NSAppleEventDescriptor(string: "file:///Users/lesir/AlphaTab/"), at: 1)
+                        let p2Tabs = NSAppleEventDescriptor.list()
+                        p2Tabs.insert(NSAppleEventDescriptor(string: "file:///Users/lesir/ActiveTab/"), at: 1)
+                        win1.insert(p1Tabs, at: 1)
+                        win1.insert(p2Tabs, at: 2)
+                        outer.insert(win1, at: 1)
+                        return .descriptor(outer)
+                    }
+                }
+
+                return .descriptor(NSAppleEventDescriptor.list())
+            }
+        }
+
+        let spy = TransportSpy()
+        let runningQuery = MockApplicationQuery(
+            installed: [FinderProvider.bundleIdentifier, QSpaceProvider.proBundleIdentifier],
+            running: [
+                FinderProvider.bundleIdentifier: [RunningAppInstance(bundleIdentifier: FinderProvider.bundleIdentifier, processIdentifier: 1001)],
+                QSpaceProvider.proBundleIdentifier: [RunningAppInstance(bundleIdentifier: QSpaceProvider.proBundleIdentifier, processIdentifier: 1002)]
+            ]
+        )
+
+        let client = DirectAppleEventClient(
+            appQuery: runningQuery,
+            authorizer: { _, _ in },
+            cacheInvalidator: { _ in },
+            eventSender: { event, bundleID, _ in
+                spy.handle(event: event, bundleID: bundleID, sleepUs: 20_000)
+            }
+        )
+
+        // 1. Three concurrent QSpace queries + one Finder query:
+        //    - Same-bundle QSpace queries MUST serialize (maxInFlight == 1 -> zero 507ms AE collision!)
+        //    - Cross-bundle Finder + QSpace queries MUST still run in parallel (maxTotal >= 2!)
+        async let q1 = client.queryQSpaceFoldersResult(bundleIdentifier: QSpaceProvider.proBundleIdentifier, timeout: 2.0)
+        async let q2 = client.queryQSpaceFoldersResult(bundleIdentifier: QSpaceProvider.proBundleIdentifier, timeout: 2.0)
+        async let q3 = client.queryQSpaceFoldersResult(bundleIdentifier: QSpaceProvider.proBundleIdentifier, timeout: 2.0)
+        async let f1 = client.queryFinderWindowsResult(timeout: 2.0)
+
+        let (rQ1, rQ2, rQ3, rF1) = try await (q1, q2, q3, f1)
+        let snap = spy.snapshot()
+
+        XCTAssertEqual(snap.maxPerBundle[QSpaceProvider.proBundleIdentifier], 1, "Same target bundle ID must be strictly serialized")
+        XCTAssertGreaterThanOrEqual(snap.maxTotal, 2, "Different target apps (Finder & QSpace) must execute concurrently")
+        XCTAssertEqual(snap.callsByBundle[FinderProvider.bundleIdentifier], 1, "Finder fast path must complete in exactly 1 AE")
+        XCTAssertEqual(snap.callsByBundle[QSpaceProvider.proBundleIdentifier], 9, "Each QSpace 3-AE fast-path query must send exactly 3 AEs (3 * 3 = 9)")
+
+        // Verify Finder 1-AE result ordering
+        XCTAssertEqual(rF1.records.map(\.rawLocation), ["file:///Users/lesir/code/fos/", "file:///Users/lesir/Desktop/"])
+        XCTAssertEqual(rF1.records.map(\.windowIndex), [1, 2])
+
+        // Verify QSpace 3-AE fast path active pane & tab priority ordering
+        for result in [rQ1, rQ2, rQ3] {
+            let parsed = QSpaceProvider.parseDirectRecords(
+                result.records,
+                fileSystem: PermissiveFileSystem(),
+                homeDirectory: "/Users/lesir"
+            )
+            XCTAssertEqual(parsed.map(\.path), [
+                "/Users/lesir/ActivePane",
+                "/Users/lesir/Alpha",
+                "/Users/lesir/ActiveTab",
+                "/Users/lesir/AlphaTab"
+            ])
+            XCTAssertEqual(parsed.first?.isActive, true)
+        }
+
+        // 2. Finder 0-window (-1728 errAENoSuchObject) returns .confirmedEmpty in exactly 1 AE (no sendCount)
+        spy.resetCounts()
+        spy.setFinderEmptyMode(true)
+        let emptyFinder = try await client.queryFinderWindowsResult(timeout: 2.0)
+        XCTAssertEqual(emptyFinder, .confirmedEmpty)
+        XCTAssertEqual(spy.snapshot().callsByBundle[FinderProvider.bundleIdentifier], 1)
+
+        // 3. Mid-flight Task cancellation stops BEFORE subsequent AEs are sent
+        spy.resetCounts()
+        final class TaskBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var task: Task<DirectAEQueryResult<DirectQSpaceFolderRecord>, Error>?
+            func set(_ task: Task<DirectAEQueryResult<DirectQSpaceFolderRecord>, Error>) {
+                lock.withLock { self.task = task }
+            }
+            func cancel() {
+                lock.withLock { task }?.cancel()
+            }
+        }
+        let taskBox = TaskBox()
+        spy.setCancelAfterFirstQSpaceAE {
+            taskBox.cancel()
+        }
+        let task = Task {
+            try await client.queryQSpaceFoldersResult(bundleIdentifier: QSpaceProvider.proBundleIdentifier, timeout: 2.0)
+        }
+        taskBox.set(task)
+        do {
+            _ = try await task.value
+            XCTFail("Expected cancelled QSpace DirectAE query to throw AppleScriptError.cancelled")
+        } catch let err as AppleScriptError {
+            XCTAssertEqual(err, .cancelled)
+        }
+        // Allow serial queue item to unwind cleanly
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(
+            spy.snapshot().callsByBundle[QSpaceProvider.proBundleIdentifier],
+            1,
+            "Cancellation after AE #1 must abort before sending AE #2 or AE #3"
+        )
+    }
+
+    func testConfirmedEmptyFromDirectAESuppressesAXFallbackForFinderQSpaceAndBloom() async throws {
+        final class EmptyAndBloomMockDirectAE: DirectAppleEventQuerying, @unchecked Sendable {
+            let finderResult: DirectAEQueryResult<DirectFinderWindowRecord>
+            let qspaceResult: DirectAEQueryResult<DirectQSpaceFolderRecord>
+            let bloomResult: DirectAEQueryResult<DirectBloomFolderRecord>?
+
+            init(
+                finderResult: DirectAEQueryResult<DirectFinderWindowRecord>,
+                qspaceResult: DirectAEQueryResult<DirectQSpaceFolderRecord>,
+                bloomResult: DirectAEQueryResult<DirectBloomFolderRecord>?
+            ) {
+                self.finderResult = finderResult
+                self.qspaceResult = qspaceResult
+                self.bloomResult = bloomResult
+            }
+
+            func queryFinderWindows(timeout: TimeInterval) async throws -> [DirectFinderWindowRecord] {
+                finderResult.records
+            }
+
+            func queryQSpaceFolders(bundleIdentifier: String, timeout: TimeInterval) async throws -> [DirectQSpaceFolderRecord] {
+                qspaceResult.records
+            }
+
+            func queryFinderWindowsResult(timeout: TimeInterval) async throws -> DirectAEQueryResult<DirectFinderWindowRecord> {
+                finderResult
+            }
+
+            func queryQSpaceFoldersResult(bundleIdentifier: String, timeout: TimeInterval) async throws -> DirectAEQueryResult<DirectQSpaceFolderRecord> {
+                qspaceResult
+            }
+
+            func queryBloomFoldersResult(timeout: TimeInterval) async throws -> DirectAEQueryResult<DirectBloomFolderRecord>? {
+                bloomResult
+            }
+        }
+
+        let runningQuery = MockApplicationQuery(
+            installed: [FinderProvider.bundleIdentifier, QSpaceProvider.proBundleIdentifier, BloomProvider.bundleIdentifier],
+            running: [
+                FinderProvider.bundleIdentifier: [RunningAppInstance(bundleIdentifier: FinderProvider.bundleIdentifier, processIdentifier: 2001)],
+                QSpaceProvider.proBundleIdentifier: [RunningAppInstance(bundleIdentifier: QSpaceProvider.proBundleIdentifier, processIdentifier: 2002)],
+                BloomProvider.bundleIdentifier: [RunningAppInstance(bundleIdentifier: BloomProvider.bundleIdentifier, processIdentifier: 2003)]
+            ]
+        )
+        let axReader = MockAXFolderReader(candidatesByPID: [
+            2001: [AXWindowFolderCandidate(rawLocation: "/Users/lesir/ShouldNotHitFinderAX", windowIndex: 1, isActive: true)],
+            2002: [AXWindowFolderCandidate(rawLocation: "/Users/lesir/ShouldNotHitQSpaceAX", windowIndex: 1, isActive: true)],
+            2003: [AXWindowFolderCandidate(rawLocation: "/Users/lesir/ShouldNotHitBloomAX", windowIndex: 1, isActive: true)]
+        ])
+        let forbiddenExecutor = MockAppleScriptExecutor { _, _, _, _ in
+            XCTFail("osascript executor must NOT run when DirectAE succeeded")
+            return ""
+        }
+
+        // 1. `.confirmedEmpty` suppresses AX fallback across Finder, QSpace, and Bloom
+        let confirmedEmptyAE = EmptyAndBloomMockDirectAE(
+            finderResult: .confirmedEmpty,
+            qspaceResult: .confirmedEmpty,
+            bloomResult: .confirmedEmpty
+        )
+        let finder = FinderProvider(executor: forbiddenExecutor, appQuery: runningQuery, axReader: axReader, fileSystem: PermissiveFileSystem(), directAEClient: confirmedEmptyAE)
+        let qspace = QSpaceProvider(executor: forbiddenExecutor, appQuery: runningQuery, axReader: axReader, fileSystem: PermissiveFileSystem(), directAEClient: confirmedEmptyAE)
+        let bloom = BloomProvider(executor: forbiddenExecutor, appQuery: runningQuery, axReader: axReader, fileSystem: PermissiveFileSystem(), directAEClient: confirmedEmptyAE)
+
+        let fEntries = await finder.fetchOpenFolders()
+        let qEntries = await qspace.fetchOpenFolders()
+        let bEntries = await bloom.fetchOpenFolders()
+        XCTAssertTrue(fEntries.isEmpty)
+        XCTAssertTrue(qEntries.isEmpty)
+        XCTAssertTrue(bEntries.isEmpty)
+        XCTAssertTrue(axReader.calledPIDs.isEmpty, ".confirmedEmpty must NEVER trigger AX fallback")
+
+        // 2. Virtual/remote-only DirectAE records (Trash / sftp://) also suppress AX fallback
+        let remoteOnlyAE = EmptyAndBloomMockDirectAE(
+            finderResult: .records([DirectFinderWindowRecord(windowIndex: 1, rawLocation: "/Users/lesir/.Trash")]),
+            qspaceResult: .records([DirectQSpaceFolderRecord(windowIndex: 1, isActive: true, role: "active_pane", rawURL: "sftp://host/data")]),
+            bloomResult: .records([
+                DirectBloomFolderRecord(windowIndex: 1, isActive: true, role: "window", rawLocation: "file:///Users/lesir/BloomDirect/"),
+                DirectBloomFolderRecord(windowIndex: 1, isActive: false, role: "tab", rawLocation: "/Users/lesir/BloomTab")
+            ])
+        )
+        let fRemote = await FinderProvider(executor: forbiddenExecutor, appQuery: runningQuery, axReader: axReader, fileSystem: PermissiveFileSystem(), directAEClient: remoteOnlyAE).fetchOpenFolders()
+        let qRemote = await QSpaceProvider(executor: forbiddenExecutor, appQuery: runningQuery, axReader: axReader, fileSystem: PermissiveFileSystem(), directAEClient: remoteOnlyAE).fetchOpenFolders()
+        let bDirect = await BloomProvider(executor: forbiddenExecutor, appQuery: runningQuery, axReader: axReader, fileSystem: PermissiveFileSystem(), directAEClient: remoteOnlyAE).fetchOpenFolders()
+
+        XCTAssertTrue(fRemote.isEmpty)
+        XCTAssertTrue(qRemote.isEmpty)
+        XCTAssertEqual(bDirect.map(\.path), ["/Users/lesir/BloomDirect", "/Users/lesir/BloomTab"])
+        XCTAssertEqual(bDirect.first?.isActive, true)
+        XCTAssertTrue(axReader.calledPIDs.isEmpty, "Definitive DirectAE results must NEVER trigger AX fallback")
+
+        // 3. Bloom SDEF XML parser extracts custom 4-char codes cleanly (0 OSA/YARA RAM)
+        let sampleBloomSDEF = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <dictionary title="Bloom Terminology">
+            <suite name="Standard Suite" code="????">
+                <class name="window" code="cwin" description="Standard window"/>
+            </suite>
+            <suite name="Bloom Suite" code="BlmS">
+                <class name="window" code="BlWn" description="Bloom window">
+                    <property name="rootURL" code="rURL" type="text"/>
+                    <property name="rootPath" code="rPth" type="text"/>
+                </class>
+                <class name="pane" code="BlPn"/>
+                <class name="tab" code="BlTb"/>
+            </suite>
+        </dictionary>
+        """
+        let schema = BloomSDEFParser.parse(xmlData: Data(sampleBloomSDEF.utf8))
+        XCTAssertEqual(schema?.windowClass, DirectAppleEventClient.fourCharCode("BlWn"))
+        XCTAssertEqual(schema?.paneClass, DirectAppleEventClient.fourCharCode("BlPn"))
+        XCTAssertEqual(schema?.tabClass, DirectAppleEventClient.fourCharCode("BlTb"))
+        XCTAssertEqual(schema?.rootURLProperty, DirectAppleEventClient.fourCharCode("rURL"))
+        XCTAssertEqual(schema?.rootPathProperty, DirectAppleEventClient.fourCharCode("rPth"))
+
+        // 4. Bloom DirectAE returns nil when SDEF unavailable -> seamlessly falls back to AppleScriptExecutor
+        let fallbackScript = MockAppleScriptExecutor { _, _, _, _ in
+            "1\u{1F}1\u{1F}window\u{1F}file:///Users/lesir/BloomFallback/\u{1F}BloomFallback\u{1F}BloomFallback"
+        }
+        let nilBloomAE = EmptyAndBloomMockDirectAE(finderResult: .confirmedEmpty, qspaceResult: .confirmedEmpty, bloomResult: nil)
+        let bFallback = await BloomProvider(executor: fallbackScript, appQuery: runningQuery, axReader: axReader, fileSystem: PermissiveFileSystem(), directAEClient: nilBloomAE).fetchOpenFolders()
+        XCTAssertEqual(bFallback.map(\.path), ["/Users/lesir/BloomFallback"])
+        XCTAssertEqual(fallbackScript.invocations.count, 1)
+    }
+
+    func testProviderAggregatorCoalescesConcurrentRefreshesAndCancellationPreservesSiblingWaiter() async {
+        final class SlowTrackingProvider: FileManagerProvider, @unchecked Sendable {
+            let kind: FileManagerKind
+            let isInstalled = true
+            let isRunning = true
+            let delayNs: UInt64
+            let entries: [FolderEntry]
+            private let lock = NSLock()
+            private var _fetchCount = 0
+            private var _cancelledCount = 0
+
+            init(kind: FileManagerKind, delayNs: UInt64, entries: [FolderEntry]) {
+                self.kind = kind
+                self.delayNs = delayNs
+                self.entries = entries
+            }
+
+            var fetchCount: Int { lock.withLock { _fetchCount } }
+            var cancelledCount: Int { lock.withLock { _cancelledCount } }
+
+            func fetchOpenFolders() async -> [FolderEntry] {
+                lock.withLock { _fetchCount += 1 }
+                do {
+                    try await Task.sleep(nanoseconds: delayNs)
+                } catch {
+                    lock.withLock { _cancelledCount += 1 }
+                    return []
+                }
+                return entries
+            }
+        }
+
+        let finder = SlowTrackingProvider(
+            kind: .finder,
+            delayNs: 90_000_000,
+            entries: [FolderEntry(url: URL(fileURLWithPath: "/Users/lesir/CoalescedFinder"), source: .finder, isActive: true, rank: 0)]
+        )
+        let qspace = SlowTrackingProvider(
+            kind: .qspace,
+            delayNs: 110_000_000,
+            entries: [FolderEntry(url: URL(fileURLWithPath: "/Users/lesir/CoalescedQSpace"), source: .qspace, isActive: false, rank: 0)]
+        )
+
+        let aggregator = ProviderAggregator(
+            providers: [finder, qspace],
+            cacheTTL: 0,
+            freshRefreshWindow: 0,
+            workspaceNotificationCenter: nil,
+            distributedNotificationCenter: nil
+        )
+
+        // 1. Four concurrent refreshAllFolders / refreshAllFoldersStreaming calls coalesce into 1 fetch per provider
+        async let r1 = aggregator.refreshAllFolders(enabledKinds: [.finder, .qspace], forceRefresh: true)
+        async let r2 = aggregator.refreshAllFoldersStreaming(enabledKinds: [.finder, .qspace], forceRefresh: true)
+        async let r3 = aggregator.refreshAllFolders(enabledKinds: [.finder, .qspace], forceRefresh: true)
+        async let r4 = aggregator.fetchAllFolders(enabledKinds: [.finder, .qspace], favorites: [], recents: [])
+
+        let results = await [r1, r2, r3, r4]
+        XCTAssertEqual(finder.fetchCount, 1, "Concurrent callers must coalesce into 1 Finder fetch")
+        XCTAssertEqual(qspace.fetchCount, 1, "Concurrent callers must coalesce into 1 QSpace fetch")
+        for res in results {
+            XCTAssertEqual(res.map(\.path), ["/Users/lesir/CoalescedFinder", "/Users/lesir/CoalescedQSpace"])
+        }
+
+        // 2. Cancelling one waiter does NOT abort a sibling waiter sharing the same in-flight fetch
+        let taskA = Task {
+            await aggregator.refreshAllFolders(enabledKinds: [.finder], forceRefresh: true)
+        }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        let taskB = Task {
+            await aggregator.refreshAllFolders(enabledKinds: [.finder], forceRefresh: true)
+        }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        taskA.cancel()
+
+        let bEntries = await taskB.value
+        _ = await taskA.value
+        XCTAssertEqual(finder.fetchCount, 2, "Task A and Task B must have shared one in-flight fetch")
+        XCTAssertEqual(finder.cancelledCount, 0, "Sibling waiter Task B must keep shared fetch alive")
+        XCTAssertEqual(bEntries.map(\.path), ["/Users/lesir/CoalescedFinder"])
+
+        // 3. Cancelling the ONLY waiter cancels the underlying provider fetch cleanly
+        let soleTask = Task {
+            await aggregator.refreshAllFolders(enabledKinds: [.finder], forceRefresh: true)
+        }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        soleTask.cancel()
+        _ = await soleTask.value
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(finder.cancelledCount, 1, "Cancelling the last remaining waiter must cancel the shared provider fetch")
+    }
+
+    func testProviderAggregatorSmartDirtyAndTTLSkipVsForcedRefreshAndSystemEvents() async {
+        let finder = MockFileManagerProvider(
+            kind: .finder,
+            entries: [FolderEntry(url: URL(fileURLWithPath: "/Users/lesir/FinderFresh"), source: .finder, isActive: true, rank: 0)]
+        )
+        let qspace = MockFileManagerProvider(
+            kind: .qspace,
+            entries: [FolderEntry(url: URL(fileURLWithPath: "/Users/lesir/QSpaceFresh"), source: .qspace, isActive: false, rank: 0)]
+        )
+
+        let clock = ManualClock()
+        let defaultCenter = NotificationCenter()
+        let wsCenter = NotificationCenter()
+        let distCenter = NotificationCenter()
+
+        let aggregator = ProviderAggregator(
+            providers: [finder, qspace],
+            cacheTTL: 1.0,
+            freshRefreshWindow: 1.0,
+            now: { clock.now() },
+            notificationCenter: defaultCenter,
+            workspaceNotificationCenter: wsCenter,
+            distributedNotificationCenter: distCenter
+        )
+
+        // 1. Initial warm fetch clears dirty flags and records timestamps
+        let initial = await aggregator.refreshAllFoldersStreaming(enabledKinds: [.finder, .qspace], forceRefresh: true)
+        XCTAssertEqual(initial.map(\.path), ["/Users/lesir/FinderFresh", "/Users/lesir/QSpaceFresh"])
+        XCTAssertEqual(finder.fetchCount, 1)
+        XCTAssertEqual(qspace.fetchCount, 1)
+        XCTAssertFalse(aggregator.dirtyProviderKinds.contains(.finder))
+        XCTAssertFalse(aggregator.dirtyProviderKinds.contains(.qspace))
+        XCTAssertNotNil(aggregator.lastRefreshedTimestamp(for: .finder))
+
+        // 2. Clean & within < 1.0s: forceRefresh == false skips live AE burst completely (0 fetches!)
+        clock.advance(by: 0.35)
+        let skipped = await aggregator.refreshAllFoldersStreaming(enabledKinds: [.finder, .qspace], forceRefresh: false)
+        XCTAssertEqual(skipped.map(\.path), ["/Users/lesir/FinderFresh", "/Users/lesir/QSpaceFresh"])
+        XCTAssertEqual(finder.fetchCount, 1, "Clean fresh Finder must skip redundant live AE fetch")
+        XCTAssertEqual(qspace.fetchCount, 1, "Clean fresh QSpace must skip redundant live AE fetch")
+
+        // 3. forceRefresh == true still runs a live fetch even while clean & within < 1.0s
+        _ = await aggregator.refreshAllFolders(enabledKinds: [.finder, .qspace], forceRefresh: true)
+        XCTAssertEqual(finder.fetchCount, 2)
+        XCTAssertEqual(qspace.fetchCount, 2)
+
+        // 4. FileManagerAXWatcher event marks ONLY Finder dirty -> forceRefresh: false refreshes ONLY Finder!
+        clock.advance(by: 0.2)
+        defaultCenter.post(
+            name: .fosFileManagerActivityDidOccur,
+            object: nil,
+            userInfo: [FileManagerAXWatcher.activityKindUserInfoKey: FileManagerKind.finder.rawValue]
+        )
+        XCTAssertTrue(aggregator.dirtyProviderKinds.contains(.finder))
+        XCTAssertFalse(aggregator.dirtyProviderKinds.contains(.qspace))
+
+        _ = await aggregator.refreshAllFoldersStreaming(enabledKinds: [.finder, .qspace], forceRefresh: false)
+        XCTAssertEqual(finder.fetchCount, 3, "Dirty Finder must be queried live")
+        XCTAssertEqual(qspace.fetchCount, 2, "Clean fresh sibling QSpace must be reused without live AE")
+
+        // 5. NSWorkspace deactivate marks that specific provider dirty
+        wsCenter.post(
+            name: NSWorkspace.didDeactivateApplicationNotification,
+            object: nil,
+            userInfo: ["bundleIdentifier": QSpaceProvider.proBundleIdentifier]
+        )
+        XCTAssertTrue(aggregator.dirtyProviderKinds.contains(.qspace))
+        XCTAssertFalse(aggregator.dirtyProviderKinds.contains(.finder))
+
+        _ = await aggregator.refreshAllFolders(enabledKinds: [.finder, .qspace], forceRefresh: false)
+        XCTAssertEqual(finder.fetchCount, 3)
+        XCTAssertEqual(qspace.fetchCount, 3)
+
+        // 6. System wake & screen unlock mark ALL providers dirty
+        wsCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        XCTAssertTrue(aggregator.dirtyProviderKinds.contains(.finder))
+        XCTAssertTrue(aggregator.dirtyProviderKinds.contains(.qspace))
+
+        _ = await aggregator.refreshAllFolders(enabledKinds: [.finder, .qspace], forceRefresh: false)
+        XCTAssertEqual(finder.fetchCount, 4)
+        XCTAssertEqual(qspace.fetchCount, 4)
+
+        distCenter.post(name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+        XCTAssertTrue(aggregator.dirtyProviderKinds.contains(.finder))
+        XCTAssertTrue(aggregator.dirtyProviderKinds.contains(.qspace))
+
+        _ = await aggregator.refreshAllFolders(enabledKinds: [.finder, .qspace], forceRefresh: false)
+        XCTAssertEqual(finder.fetchCount, 5)
+        XCTAssertEqual(qspace.fetchCount, 5)
+
+        // 7. Advancing clock past 1.0s freshRefreshWindow expires clean cache
+        clock.advance(by: 1.1)
+        _ = await aggregator.refreshAllFoldersStreaming(enabledKinds: [.finder, .qspace], forceRefresh: false)
+        XCTAssertEqual(finder.fetchCount, 6)
+        XCTAssertEqual(qspace.fetchCount, 6)
+    }
+
+    func testAppleScriptExecutor300sAuthorizedTTLAndAutoInvalidationOnTerminateWakeUnlock() async throws {
+        XCTAssertEqual(AppleScriptExecutor.defaultAuthorizedCacheTTL, 300.0)
+
+        let finderID = FinderProvider.bundleIdentifier
+        let qspaceID = QSpaceProvider.proBundleIdentifier
+        let runningQuery = MockApplicationQuery(
+            installed: [finderID, qspaceID],
+            running: [
+                finderID: [RunningAppInstance(bundleIdentifier: finderID, processIdentifier: 1001)],
+                qspaceID: [RunningAppInstance(bundleIdentifier: qspaceID, processIdentifier: 1002)]
+            ]
+        )
+
+        final class ProbeCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var counts: [String: Int] = [:]
+            func record(_ id: String) { lock.withLock { counts[id, default: 0] += 1 } }
+            func count(for id: String) -> Int { lock.withLock { counts[id, default: 0] } }
+        }
+
+        let probes = ProbeCounter()
+        let clock = ManualClock()
+        let wsCenter = NotificationCenter()
+        let distCenter = NotificationCenter()
+
+        let executor = AppleScriptExecutor(
+            appQuery: runningQuery,
+            consentPolicy: .neverPrompt,
+            permissionCheckTimeout: 0.2,
+            authorizedCacheTTL: AppleScriptExecutor.defaultAuthorizedCacheTTL,
+            permissionProbe: { bundleID, _ in
+                probes.record(bundleID)
+                return noErr
+            },
+            now: { clock.now() },
+            workspaceNotificationCenter: wsCenter,
+            distributedNotificationCenter: distCenter
+        )
+
+        // 1. Seed authorization for Finder and QSpace
+        try await executor.verifyAutomationAuthorized(for: finderID, timeout: 1.0)
+        try await executor.verifyAutomationAuthorized(for: qspaceID, timeout: 1.0)
+        XCTAssertEqual(probes.count(for: finderID), 1)
+        XCTAssertEqual(probes.count(for: qspaceID), 1)
+
+        // 2. Stays cached across 290s (< 300s TTL)
+        clock.advance(by: 290.0)
+        try await executor.verifyAutomationAuthorized(for: finderID, timeout: 1.0)
+        try await executor.verifyAutomationAuthorized(for: qspaceID, timeout: 1.0)
+        XCTAssertEqual(probes.count(for: finderID), 1)
+        XCTAssertEqual(probes.count(for: qspaceID), 1)
+
+        // 3. Target app terminate invalidates ONLY that bundle ID
+        wsCenter.post(
+            name: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            userInfo: [AppleScriptExecutor.consentBundleIdentifierUserInfoKey: qspaceID]
+        )
+        try await executor.verifyAutomationAuthorized(for: finderID, timeout: 1.0)
+        try await executor.verifyAutomationAuthorized(for: qspaceID, timeout: 1.0)
+        XCTAssertEqual(probes.count(for: finderID), 1, "Unrelated Finder TCC cache must remain valid")
+        XCTAssertEqual(probes.count(for: qspaceID), 2, "Terminated QSpace TCC cache must be invalidated immediately")
+
+        // 4. Screen unlock invalidates ALL cached TCC entries immediately
+        distCenter.post(name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+        try await executor.verifyAutomationAuthorized(for: finderID, timeout: 1.0)
+        try await executor.verifyAutomationAuthorized(for: qspaceID, timeout: 1.0)
+        XCTAssertEqual(probes.count(for: finderID), 2)
+        XCTAssertEqual(probes.count(for: qspaceID), 3)
+
+        // 5. System wake invalidates ALL cached TCC entries immediately
+        wsCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+        try await executor.verifyAutomationAuthorized(for: finderID, timeout: 1.0)
+        XCTAssertEqual(probes.count(for: finderID), 3)
+
+        // 6. Advancing past 300s TTL forces a fresh probe
+        clock.advance(by: 305.0)
+        try await executor.verifyAutomationAuthorized(for: finderID, timeout: 1.0)
+        XCTAssertEqual(probes.count(for: finderID), 4)
+    }
+
+    @MainActor
+    func testFileManagerAXWatcherEmitsDirtyNotificationAndResyncsAfterUnlock() async {
+        final class CountingQuery: ApplicationQuerying, @unchecked Sendable {
+            private let lock = NSLock()
+            var queryCount = 0
+            func isInstalled(bundleIdentifier: String) -> Bool { true }
+            func runningInstances(bundleIdentifier: String) -> [RunningAppInstance] {
+                lock.withLock { queryCount += 1 }
+                return []
+            }
+        }
+
+        let query = CountingQuery()
+        var locked = true
+        let defaultCenter = NotificationCenter()
+        let wsCenter = NotificationCenter()
+        let distCenter = NotificationCenter()
+
+        let watcher = FileManagerAXWatcher(
+            appQuery: query,
+            debounceInterval: 0.2,
+            minimumRefreshInterval: 0.2,
+            screenLockChecker: { locked },
+            notificationCenter: defaultCenter,
+            workspaceNotificationCenter: wsCenter,
+            distributedNotificationCenter: distCenter
+        )
+        defer { watcher.stop() }
+
+        // 1. Syncing while locked skips querying/attaching observers
+        watcher.syncWatchedApplications(
+            enabledKinds: [.finder],
+            isAccessibilityTrusted: true,
+            onChange: {}
+        )
+        XCTAssertEqual(query.queryCount, 0, "Sync while locked must detach observers and skip attaching")
+
+        // 2. Unlocking screen triggers automatic re-sync cleanly
+        locked = false
+        distCenter.post(name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertGreaterThan(query.queryCount, 0, "Unlock notification must auto re-sync FileManagerAXWatcher observers")
+
+        // 3. Observed AX event emits .fosFileManagerActivityDidOccur immediately (prior to debounce)
+        final class NotificationCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _count = 0
+            func increment() { lock.withLock { _count += 1 } }
+            var count: Int { lock.withLock { _count } }
+        }
+        let activityNotifications = NotificationCounter()
+        let token = defaultCenter.addObserver(
+            forName: .fosFileManagerActivityDidOccur,
+            object: nil,
+            queue: nil
+        ) { _ in
+            activityNotifications.increment()
+        }
+        defer { defaultCenter.removeObserver(token) }
+
+        watcher.handleObservedEvent(from: 9999)
+        XCTAssertEqual(activityNotifications.count, 1, "AX event must post immediate dirty notification before debounce timer")
     }
 }

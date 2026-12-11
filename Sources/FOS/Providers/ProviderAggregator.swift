@@ -1,31 +1,47 @@
+import AppKit
 import Foundation
 
-/// Aggregates, ranks, deduplicates, and caches open folders across Finder, Bloom, QSpace,
+/// Aggregates, ranks, deduplicates, coalesces, and caches open folders across Finder, Bloom, QSpace,
 /// user Favorites, and Recent folders.
 ///
 /// Design guarantees:
 /// - Queries all enabled and currently running providers concurrently via `withTaskGroup`,
 ///   never invoking providers that are disabled or not running.
+/// - Per-provider in-flight fetch coalescing: concurrent callers (`AppDelegate` + `OutOfProcessStatusBarController`)
+///   share an active live fetch rather than firing colliding AppleEvents against the same target app.
+/// - Smart per-provider dirty + freshness tracking (`lastRefreshedAtByKind`, `dirtyProviders`): automatically
+///   marks providers dirty on `FileManagerAXWatcher` events, `NSWorkspace` deactivate/launch/terminate,
+///   system wake, screen unlock, and TCC resolution. When `forceRefresh: false` and all running providers
+///   are clean and refreshed within `< 1.0s`, skips the redundant live AE burst in `< 0.1ms`.
+/// - Zero-IPC `< 0.15ms` synchronous `cachedEntriesSnapshot(...)` backed by `RunningAppStateCache`.
 /// - Deterministic active-first & source-priority ranking aligned with `FuzzyMatcher.defaultOrder`.
 /// - Cross-manager path deduplication using `FolderEntry.merging(secondarySource:isActive:)`
 ///   so folders open in multiple managers appear once with secondary badge sources preserved.
-/// - Appends `.favorite` and `.recent` folders with lower rank than live open windows (and merges
-///   them into `secondarySources` if already present from a live manager or favorite).
-/// - Short-TTL cache (default 400ms) keyed by `(enabledKinds, favorites, recents)` plus explicit
-///   `refreshAllFolders(...)` / `invalidateCache()` and synchronous `providerStatuses(...)` for UI.
 public final class ProviderAggregator: FolderAggregating, @unchecked Sendable {
-    public static let defaultCacheTTL: TimeInterval = 0.4
+    public static let defaultCacheTTL: TimeInterval = 1.0
+    public static let defaultFreshRefreshWindow: TimeInterval = 1.0
 
     public let providers: [any FileManagerProvider]
 
     private let cacheTTL: TimeInterval
+    private let freshRefreshWindow: TimeInterval
     private let now: @Sendable () -> Date
     private let notificationCenter: NotificationCenter
+    private let workspaceNotificationCenter: NotificationCenter?
+    private let distributedNotificationCenter: NotificationCenter?
     private let lock = NSLock()
+
     private var cachedSnapshot: CachedSnapshot?
     private var lastOpenCountsByKind: [FileManagerKind: Int] = [:]
     private var lastEntriesByProviderIndex: [Int: [FolderEntry]] = [:]
-    private nonisolated(unsafe) var consentObserver: NSObjectProtocol?
+    private var lastRefreshedAtByKind: [FileManagerKind: Date] = [:]
+    private var dirtyProviders: Set<FileManagerKind> = Set(FileManagerKind.fileManagerApps)
+    private var dirtyGenerationByKind: [FileManagerKind: UInt64] = [:]
+    private var inFlightFetchesByProviderIndex: [Int: SharedProviderFetch] = [:]
+
+    private nonisolated(unsafe) var defaultCenterObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var distributedObservers: [NSObjectProtocol] = []
 
     private struct CacheKey: Equatable {
         let enabledKinds: Set<FileManagerKind>
@@ -46,27 +62,71 @@ public final class ProviderAggregator: FolderAggregating, @unchecked Sendable {
             QSpaceProvider()
         ],
         cacheTTL: TimeInterval = ProviderAggregator.defaultCacheTTL,
+        freshRefreshWindow: TimeInterval = ProviderAggregator.defaultFreshRefreshWindow,
         now: @escaping @Sendable () -> Date = Date.init,
-        notificationCenter: NotificationCenter = .default
+        notificationCenter: NotificationCenter = .default,
+        workspaceNotificationCenter: NotificationCenter? = NSWorkspace.shared.notificationCenter,
+        distributedNotificationCenter: NotificationCenter? = DistributedNotificationCenter.default()
     ) {
         self.providers = providers
         self.cacheTTL = max(0, cacheTTL)
+        self.freshRefreshWindow = max(0, freshRefreshWindow)
         self.now = now
         self.notificationCenter = notificationCenter
+        self.workspaceNotificationCenter = workspaceNotificationCenter
+        self.distributedNotificationCenter = distributedNotificationCenter
 
-        self.consentObserver = notificationCenter.addObserver(
-            forName: .fosAutomationPermissionDidResolve,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            self?.invalidateCache()
-        }
+        installObservers()
     }
 
     deinit {
-        if let consentObserver {
-            notificationCenter.removeObserver(consentObserver)
+        for token in defaultCenterObservers {
+            notificationCenter.removeObserver(token)
         }
+        if let wsCenter = workspaceNotificationCenter {
+            for token in workspaceObservers {
+                wsCenter.removeObserver(token)
+            }
+        }
+        if let dnc = distributedNotificationCenter {
+            for token in distributedObservers {
+                dnc.removeObserver(token)
+            }
+        }
+    }
+
+    // MARK: - Dirty State & Freshness Inspection
+
+    /// Marks a specific file manager kind dirty and clears the short-TTL snapshot so the next
+    /// refresh queries that provider live.
+    public func markDirty(_ kind: FileManagerKind) {
+        guard kind.isExternalFileManager else { return }
+        lock.withLock {
+            dirtyProviders.insert(kind)
+            dirtyGenerationByKind[kind, default: 0] &+= 1
+            cachedSnapshot = nil
+        }
+    }
+
+    /// Marks every external file manager provider dirty and clears the short-TTL snapshot.
+    public func markAllDirty() {
+        lock.withLock {
+            for kind in FileManagerKind.fileManagerApps {
+                dirtyProviders.insert(kind)
+                dirtyGenerationByKind[kind, default: 0] &+= 1
+            }
+            cachedSnapshot = nil
+        }
+    }
+
+    /// Read-only snapshot of file manager kinds currently marked dirty.
+    public var dirtyProviderKinds: Set<FileManagerKind> {
+        lock.withLock { dirtyProviders }
+    }
+
+    /// Most recent successful refresh timestamp for `kind`, if any.
+    public func lastRefreshedTimestamp(for kind: FileManagerKind) -> Date? {
+        lock.withLock { lastRefreshedAtByKind[kind] }
     }
 
     // MARK: - FolderAggregating
@@ -80,46 +140,52 @@ public final class ProviderAggregator: FolderAggregating, @unchecked Sendable {
             enabledKinds: enabledKinds,
             favorites: favorites,
             recents: recents,
-            bypassCache: false
+            mode: .ttlCached,
+            onPartialUpdate: nil
         )
     }
 
-    /// Forces a fresh live fetch across all enabled running providers, bypassing and refreshing the TTL cache.
+    /// Fetches live folders across enabled running providers (coalescing concurrent calls).
+    /// When `forceRefresh` is `false` and all active running providers are clean and refreshed
+    /// within `freshRefreshWindow` (`< 1.0s`), returns the warm snapshot immediately with zero AEs.
     public func refreshAllFolders(
         enabledKinds: Set<FileManagerKind>,
         favorites: [URL] = [],
-        recents: [URL] = []
+        recents: [URL] = [],
+        forceRefresh: Bool = true
     ) async -> [FolderEntry] {
         await fetchFolders(
             enabledKinds: enabledKinds,
             favorites: favorites,
             recents: recents,
-            bypassCache: true,
+            mode: forceRefresh ? .forcedLive : .smartFreshness,
             onPartialUpdate: nil
         )
     }
 
-    /// Forces a fresh live fetch across all enabled running providers while streaming progressive
-    /// merged results as each individual provider finishes — ensuring fast providers (e.g. Finder ~12ms)
-    /// are never blocked behind slower providers.
+    /// Fetches live folders across enabled running providers while streaming progressive merged
+    /// results as each provider completes (coalescing concurrent calls).
+    /// When `forceRefresh` is `false` and all active running providers are clean and refreshed
+    /// within `freshRefreshWindow` (`< 1.0s`), skips the redundant AE burst and returns immediately.
     public func refreshAllFoldersStreaming(
         enabledKinds: Set<FileManagerKind>,
         favorites: [URL] = [],
         recents: [URL] = [],
+        forceRefresh: Bool = true,
         onPartialUpdate: (@Sendable ([FolderEntry]) -> Void)? = nil
     ) async -> [FolderEntry] {
         await fetchFolders(
             enabledKinds: enabledKinds,
             favorites: favorites,
             recents: recents,
-            bypassCache: true,
+            mode: forceRefresh ? .forcedLive : .smartFreshness,
             onPartialUpdate: onPartialUpdate
         )
     }
 
-    /// Synchronously builds a ranked `[FolderEntry]` snapshot (< 0.1ms, zero IPC) from the most recent
-    /// per-provider live results for currently running enabled file managers, combined with current
-    /// `favorites` and `recents`. Enables 0ms zero-spinner display the instant a dialog opens.
+    /// Synchronously builds a ranked `[FolderEntry]` snapshot (`< 0.15ms`, zero IPC via `RunningAppStateCache`)
+    /// from the most recent per-provider live results for currently running enabled file managers,
+    /// combined with current `favorites` and `recents`.
     public func cachedEntriesSnapshot(
         enabledKinds: Set<FileManagerKind>,
         favorites: [URL] = [],
@@ -156,15 +222,13 @@ public final class ProviderAggregator: FolderAggregating, @unchecked Sendable {
         return merged
     }
 
-    /// Clears the short-TTL snapshot cache so the next fetch queries providers live.
+    /// Clears the short-TTL snapshot cache and marks all providers dirty so the next fetch queries live.
     public func invalidateCache() {
-        lock.withLock {
-            cachedSnapshot = nil
-        }
+        markAllDirty()
     }
 
     /// Returns a synchronous runtime status summary for every registered file manager provider,
-    /// suitable for Menu Bar and Preferences UI updates.
+    /// suitable for Menu Bar and Preferences UI updates (zero-IPC hot path via `RunningAppStateCache`).
     public func providerStatuses(
         enabledKinds: Set<FileManagerKind> = FileManagerKind.defaultEnabled
     ) -> [ProviderStatusSummary] {
@@ -184,14 +248,106 @@ public final class ProviderAggregator: FolderAggregating, @unchecked Sendable {
         }
     }
 
+    // MARK: - System Lifecycle Observers
+
+    private func installObservers() {
+        let consentToken = notificationCenter.addObserver(
+            forName: .fosAutomationPermissionDidResolve,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.invalidateCache()
+        }
+        let axActivityToken = notificationCenter.addObserver(
+            forName: .fosFileManagerActivityDidOccur,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            if let rawKind = notification.userInfo?[FileManagerAXWatcher.activityKindUserInfoKey] as? String,
+               let kind = FileManagerKind(rawValue: rawKind) {
+                self?.markDirty(kind)
+            } else {
+                self?.markAllDirty()
+            }
+        }
+        defaultCenterObservers = [consentToken, axActivityToken]
+
+        if let wsCenter = workspaceNotificationCenter {
+            let appEventHandler: @Sendable (Notification) -> Void = { [weak self] notification in
+                let bundleID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+                    ?? (notification.userInfo?["bundleIdentifier"] as? String)
+                guard let bundleID, let kind = FileManagerKind.from(bundleIdentifier: bundleID) else {
+                    return
+                }
+                self?.markDirty(kind)
+            }
+            let wakeHandler: @Sendable (Notification) -> Void = { [weak self] _ in
+                self?.markAllDirty()
+            }
+            workspaceObservers = [
+                wsCenter.addObserver(
+                    forName: NSWorkspace.didDeactivateApplicationNotification,
+                    object: nil,
+                    queue: nil,
+                    using: appEventHandler
+                ),
+                wsCenter.addObserver(
+                    forName: NSWorkspace.didLaunchApplicationNotification,
+                    object: nil,
+                    queue: nil,
+                    using: appEventHandler
+                ),
+                wsCenter.addObserver(
+                    forName: NSWorkspace.didTerminateApplicationNotification,
+                    object: nil,
+                    queue: nil,
+                    using: appEventHandler
+                ),
+                wsCenter.addObserver(
+                    forName: NSWorkspace.didWakeNotification,
+                    object: nil,
+                    queue: nil,
+                    using: wakeHandler
+                ),
+                wsCenter.addObserver(
+                    forName: NSWorkspace.screensDidWakeNotification,
+                    object: nil,
+                    queue: nil,
+                    using: wakeHandler
+                )
+            ]
+        }
+
+        if let dnc = distributedNotificationCenter {
+            distributedObservers = [
+                dnc.addObserver(
+                    forName: Notification.Name("com.apple.screenIsUnlocked"),
+                    object: nil,
+                    queue: nil
+                ) { [weak self] _ in
+                    self?.markAllDirty()
+                }
+            ]
+        }
+    }
+
     // MARK: - Aggregation Pipeline
+
+    private enum FetchMode {
+        /// Honors `cacheTTL` + `cacheKey` + clean dirty state (`fetchAllFolders`).
+        case ttlCached
+        /// Skips querying providers that are clean & refreshed within `freshRefreshWindow` (`forceRefresh: false`).
+        case smartFreshness
+        /// Queries all active running providers live (coalesced with any in-flight fetch) (`forceRefresh: true`).
+        case forcedLive
+    }
 
     private func fetchFolders(
         enabledKinds: Set<FileManagerKind>,
         favorites: [URL],
         recents: [URL],
-        bypassCache: Bool,
-        onPartialUpdate: (@Sendable ([FolderEntry]) -> Void)? = nil
+        mode: FetchMode,
+        onPartialUpdate: (@Sendable ([FolderEntry]) -> Void)?
     ) async -> [FolderEntry] {
         let normalizedFavoriteURLs = enabledKinds.contains(.favorite)
             ? Self.normalizeStaticURLs(favorites)
@@ -205,20 +361,6 @@ public final class ProviderAggregator: FolderAggregating, @unchecked Sendable {
             favoritePaths: normalizedFavoriteURLs.map { FolderEntry.normalizePath($0.path(percentEncoded: false)) },
             recentPaths: normalizedRecentURLs.map { FolderEntry.normalizePath($0.path(percentEncoded: false)) }
         )
-
-        if !bypassCache && cacheTTL > 0 {
-            let currentTime = now()
-            if let hit: [FolderEntry] = lock.withLock({
-                guard let snapshot = cachedSnapshot,
-                      snapshot.key == cacheKey,
-                      currentTime.timeIntervalSince(snapshot.timestamp) < cacheTTL else {
-                    return nil
-                }
-                return snapshot.entries
-            }) {
-                return hit
-            }
-        }
 
         // Select enabled, currently running external file manager providers and purge closed providers' cached entries.
         var nonRunningIndices: [Int] = []
@@ -238,29 +380,93 @@ public final class ProviderAggregator: FolderAggregating, @unchecked Sendable {
             }
         }
 
-        let allProviderKinds = providers.map(\.kind)
+        let currentTime = now()
 
-        // Seed partial results with previously cached entries for active providers so progressive
-        // updates never temporarily drop a sibling provider's folders while it is still querying.
-        var progressiveResults: [Int: (kind: FileManagerKind, entries: [FolderEntry])] = lock.withLock {
-            var seeded: [Int: (kind: FileManagerKind, entries: [FolderEntry])] = [:]
-            for (idx, provider) in activeProviders {
-                if let previous = lastEntriesByProviderIndex[idx] {
-                    seeded[idx] = (provider.kind, previous)
+        if mode == .ttlCached && cacheTTL > 0 {
+            let activeKinds = Set(activeProviders.map { $0.provider.kind })
+            if let hit: [FolderEntry] = lock.withLock({
+                guard let snapshot = cachedSnapshot,
+                      snapshot.key == cacheKey,
+                      currentTime.timeIntervalSince(snapshot.timestamp) < cacheTTL else {
+                    return nil
                 }
+                if activeKinds.contains(where: { dirtyProviders.contains($0) }) {
+                    return nil
+                }
+                return snapshot.entries
+            }) {
+                return hit
             }
-            return seeded
         }
 
-        // Fetch all enabled running providers concurrently, streaming partial updates as each completes.
+        let allProviderKinds = providers.map(\.kind)
+
+        // Determine which active providers need a live query vs can reuse clean fresh cached entries.
         var resultsByProviderIndex: [Int: (kind: FileManagerKind, entries: [FolderEntry])] = [:]
+        var progressiveResults: [Int: (kind: FileManagerKind, entries: [FolderEntry])] = [:]
+        var providersToQuery: [(index: Int, provider: any FileManagerProvider)] = []
+
+        lock.withLock {
+            let hasAnyCachedLiveEntries = activeProviders.contains { idx, _ in
+                !(lastEntriesByProviderIndex[idx]?.isEmpty ?? true)
+            }
+
+            for (idx, provider) in activeProviders {
+                let cached = lastEntriesByProviderIndex[idx]
+                if let cached {
+                    progressiveResults[idx] = (provider.kind, cached)
+                }
+
+                if mode == .smartFreshness && freshRefreshWindow > 0 && hasAnyCachedLiveEntries {
+                    let isDirty = dirtyProviders.contains(provider.kind)
+                    let lastRefreshed = lastRefreshedAtByKind[provider.kind]
+                    let isFresh = lastRefreshed.map { currentTime.timeIntervalSince($0) < freshRefreshWindow } ?? false
+                    if !isDirty && isFresh, let cached {
+                        resultsByProviderIndex[idx] = (provider.kind, cached)
+                        continue
+                    }
+                }
+                providersToQuery.append((idx, provider))
+            }
+        }
+
+        // Fast zero-AE exit when `forceRefresh == false` and every running provider is clean & fresh.
+        if providersToQuery.isEmpty {
+            let (mergedEntries, freshCounts, hasLiveEntries) = Self.mergeAndRank(
+                allProviderKinds: allProviderKinds,
+                resultsByProviderIndex: resultsByProviderIndex,
+                normalizedFavoriteURLs: normalizedFavoriteURLs,
+                normalizedRecentURLs: normalizedRecentURLs
+            )
+            let shouldCacheSnapshot = cacheTTL > 0 && (activeProviders.isEmpty || hasLiveEntries)
+            if !Task.isCancelled {
+                lock.withLock {
+                    for (kind, count) in freshCounts {
+                        lastOpenCountsByKind[kind] = count
+                    }
+                    if shouldCacheSnapshot {
+                        cachedSnapshot = CachedSnapshot(
+                            key: cacheKey,
+                            timestamp: currentTime,
+                            entries: mergedEntries
+                        )
+                    }
+                }
+            }
+            return mergedEntries
+        }
+
+        // Fetch all needed providers concurrently, coalescing with any already in-flight fetch per provider index.
         var completedCount = 0
-        let totalActiveCount = activeProviders.count
+        let totalQueryCount = providersToQuery.count
 
         await withTaskGroup(of: (Int, FileManagerKind, [FolderEntry]).self) { group in
-            for (idx, provider) in activeProviders {
-                group.addTask {
-                    let entries = await provider.fetchOpenFolders()
+            for (idx, provider) in providersToQuery {
+                group.addTask { [weak self] in
+                    guard let self else {
+                        return (idx, provider.kind, [])
+                    }
+                    let entries = await self.coalescedFetch(providerIndex: idx, provider: provider)
                     return (idx, provider.kind, entries)
                 }
             }
@@ -269,10 +475,7 @@ public final class ProviderAggregator: FolderAggregating, @unchecked Sendable {
                 resultsByProviderIndex[idx] = (kind, entries)
                 progressiveResults[idx] = (kind, entries)
                 if !Task.isCancelled {
-                    lock.withLock {
-                        lastEntriesByProviderIndex[idx] = entries
-                    }
-                    if let onPartialUpdate, completedCount < totalActiveCount {
+                    if let onPartialUpdate, completedCount < totalQueryCount {
                         let (partialMerged, partialCounts, _) = Self.mergeAndRank(
                             allProviderKinds: allProviderKinds,
                             resultsByProviderIndex: progressiveResults,
@@ -320,6 +523,79 @@ public final class ProviderAggregator: FolderAggregating, @unchecked Sendable {
 
         return mergedEntries
     }
+
+    // MARK: - Per-Provider In-Flight Fetch Coalescing
+
+    private func coalescedFetch(
+        providerIndex: Int,
+        provider: any FileManagerProvider
+    ) async -> [FolderEntry] {
+        if Task.isCancelled {
+            return []
+        }
+
+        let waiterID = UUID()
+        let shared: SharedProviderFetch = lock.withLock {
+            if let existing = inFlightFetchesByProviderIndex[providerIndex],
+               existing.reserveWaiter(id: waiterID) {
+                return existing
+            }
+            let startGen = dirtyGenerationByKind[provider.kind, default: 0]
+            let created = SharedProviderFetch(startGeneration: startGen, initialWaiterID: waiterID)
+            inFlightFetchesByProviderIndex[providerIndex] = created
+            let task = Task.detached(priority: .userInitiated) { [weak self, provider, created] in
+                let entries = await provider.fetchOpenFolders()
+                self?.completeSharedFetch(
+                    providerIndex: providerIndex,
+                    kind: provider.kind,
+                    shared: created,
+                    entries: entries,
+                    wasCancelled: Task.isCancelled
+                )
+            }
+            created.attachTask(task)
+            return created
+        }
+
+        return await shared.waitForResult(waiterID: waiterID) { [weak self, shared] in
+            self?.removeSharedFetchIfMatching(providerIndex: providerIndex, token: shared.token)
+        }
+    }
+
+    private func completeSharedFetch(
+        providerIndex: Int,
+        kind: FileManagerKind,
+        shared: SharedProviderFetch,
+        entries: [FolderEntry],
+        wasCancelled: Bool
+    ) {
+        let finishedAt = now()
+        lock.withLock {
+            if inFlightFetchesByProviderIndex[providerIndex]?.token == shared.token {
+                inFlightFetchesByProviderIndex.removeValue(forKey: providerIndex)
+            }
+            if !wasCancelled {
+                lastEntriesByProviderIndex[providerIndex] = entries
+                lastRefreshedAtByKind[kind] = finishedAt
+                // Only clear dirty flag if no new dirty event arrived while this fetch was in flight.
+                let currentGen = dirtyGenerationByKind[kind, default: 0]
+                if currentGen == shared.startGeneration {
+                    dirtyProviders.remove(kind)
+                }
+            }
+        }
+        shared.complete(with: entries)
+    }
+
+    private func removeSharedFetchIfMatching(providerIndex: Int, token: UUID) {
+        lock.withLock {
+            if inFlightFetchesByProviderIndex[providerIndex]?.token == token {
+                inFlightFetchesByProviderIndex.removeValue(forKey: providerIndex)
+            }
+        }
+    }
+
+    // MARK: - Merge & Rank
 
     private static func mergeAndRank(
         allProviderKinds: [FileManagerKind],
@@ -445,5 +721,107 @@ public final class ProviderAggregator: FolderAggregating, @unchecked Sendable {
             }
         }
         return result
+    }
+}
+
+// MARK: - Lock-Protected Coalesced Provider Fetch State
+
+private final class SharedProviderFetch: @unchecked Sendable {
+    let token = UUID()
+    let startGeneration: UInt64
+
+    private let lock = NSLock()
+    private var activeWaiterIDs: Set<UUID>
+    private var cancelledWaiterIDs: Set<UUID> = []
+    private var continuations: [UUID: CheckedContinuation<[FolderEntry], Never>] = [:]
+    private var completedResult: [FolderEntry]?
+    private var task: Task<Void, Never>?
+    private var isClosed = false
+
+    init(startGeneration: UInt64, initialWaiterID: UUID) {
+        self.startGeneration = startGeneration
+        self.activeWaiterIDs = [initialWaiterID]
+    }
+
+    func attachTask(_ task: Task<Void, Never>) {
+        let shouldCancel: Bool = lock.withLock {
+            self.task = task
+            return isClosed && completedResult == nil
+        }
+        if shouldCancel {
+            task.cancel()
+        }
+    }
+
+    func reserveWaiter(id: UUID) -> Bool {
+        lock.withLock {
+            guard !isClosed else { return false }
+            activeWaiterIDs.insert(id)
+            return true
+        }
+    }
+
+    func waitForResult(
+        waiterID: UUID,
+        onAllWaitersCancelled: @escaping @Sendable () -> Void
+    ) async -> [FolderEntry] {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let immediate: [FolderEntry]? = lock.withLock {
+                    if let result = completedResult {
+                        activeWaiterIDs.remove(waiterID)
+                        return result
+                    }
+                    if cancelledWaiterIDs.remove(waiterID) != nil {
+                        return []
+                    }
+                    continuations[waiterID] = continuation
+                    return nil
+                }
+                if let immediate {
+                    continuation.resume(returning: immediate)
+                }
+            }
+        } onCancel: {
+            let (contToResume, taskToCancel, shouldEvict): (CheckedContinuation<[FolderEntry], Never>?, Task<Void, Never>?, Bool) = lock.withLock {
+                guard completedResult == nil else {
+                    return (nil, nil, false)
+                }
+                activeWaiterIDs.remove(waiterID)
+                let cont = continuations.removeValue(forKey: waiterID)
+                if cont == nil {
+                    cancelledWaiterIDs.insert(waiterID)
+                }
+                if activeWaiterIDs.isEmpty && !isClosed {
+                    isClosed = true
+                    return (cont, task, true)
+                }
+                return (cont, nil, false)
+            }
+            contToResume?.resume(returning: [])
+            if let taskToCancel {
+                taskToCancel.cancel()
+            }
+            if shouldEvict {
+                onAllWaitersCancelled()
+            }
+        }
+    }
+
+    func complete(with entries: [FolderEntry]) {
+        let pendingContinuations: [CheckedContinuation<[FolderEntry], Never>] = lock.withLock {
+            guard completedResult == nil else { return [] }
+            completedResult = entries
+            isClosed = true
+            let all = Array(continuations.values)
+            continuations.removeAll()
+            activeWaiterIDs.removeAll()
+            cancelledWaiterIDs.removeAll()
+            task = nil
+            return all
+        }
+        for cont in pendingContinuations {
+            cont.resume(returning: entries)
+        }
     }
 }

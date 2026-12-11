@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Darwin
 import Foundation
@@ -179,7 +180,7 @@ public final class AppleScriptExecutor: AppleScriptExecuting, @unchecked Sendabl
     public static let shared = AppleScriptExecutor()
     public static let defaultTimeout: TimeInterval = 1.8
     public static let defaultPermissionCheckTimeout: TimeInterval = 0.6
-    public static let defaultAuthorizedCacheTTL: TimeInterval = 15.0
+    public static let defaultAuthorizedCacheTTL: TimeInterval = 300.0
     public static let consentBundleIdentifierUserInfoKey = "bundleIdentifier"
     public static let consentStatusUserInfoKey = "status"
 
@@ -198,6 +199,8 @@ public final class AppleScriptExecutor: AppleScriptExecuting, @unchecked Sendabl
     private let now: @Sendable () -> Date
     private let customSubprocessRunner: ScriptRunner?
     private let customInProcessRunner: ScriptRunner?
+    private let workspaceNotificationCenter: NotificationCenter?
+    private let distributedNotificationCenter: NotificationCenter?
 
     private let ioQueue: DispatchQueue
     private let permissionQueue: DispatchQueue
@@ -211,6 +214,8 @@ public final class AppleScriptExecutor: AppleScriptExecuting, @unchecked Sendabl
     private var pendingConsentQueue: [String] = []
     private var inProcessPreferredBundleIDs: Set<String> = []
     private var authorizedUntilByBundleID: [String: Date] = [:]
+    private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var distributedObservers: [NSObjectProtocol] = []
 
     // Accessed exclusively on serial `inProcessScriptQueue` (NSAppleScript is thread-affine).
     private nonisolated(unsafe) var compiledScriptsBySource: [String: NSAppleScript] = [:]
@@ -239,7 +244,9 @@ public final class AppleScriptExecutor: AppleScriptExecuting, @unchecked Sendabl
         permissionProbe: @escaping @Sendable (String, Bool) -> OSStatus = AppleScriptExecutor.systemPermissionProbe,
         now: @escaping @Sendable () -> Date = Date.init,
         subprocessRunner: ScriptRunner? = nil,
-        inProcessRunner: ScriptRunner? = nil
+        inProcessRunner: ScriptRunner? = nil,
+        workspaceNotificationCenter: NotificationCenter? = NSWorkspace.shared.notificationCenter,
+        distributedNotificationCenter: NotificationCenter? = DistributedNotificationCenter.default()
     ) {
         self.appQuery = appQuery
         self.consentPolicy = consentPolicy
@@ -251,6 +258,8 @@ public final class AppleScriptExecutor: AppleScriptExecuting, @unchecked Sendabl
         self.now = now
         self.customSubprocessRunner = subprocessRunner
         self.customInProcessRunner = inProcessRunner
+        self.workspaceNotificationCenter = workspaceNotificationCenter
+        self.distributedNotificationCenter = distributedNotificationCenter
         self.ioQueue = DispatchQueue(
             label: "net.lesir.fos.applescript.io",
             qos: .userInitiated,
@@ -270,6 +279,59 @@ public final class AppleScriptExecutor: AppleScriptExecuting, @unchecked Sendabl
             label: "net.lesir.fos.applescript.inprocess",
             qos: .userInitiated
         )
+
+        if let wsCenter = workspaceNotificationCenter {
+            let termToken = wsCenter.addObserver(
+                forName: NSWorkspace.didTerminateApplicationNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] notification in
+                let bundleID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+                    ?? (notification.userInfo?[Self.consentBundleIdentifierUserInfoKey] as? String)
+                if let bundleID, !bundleID.isEmpty {
+                    self?.invalidateAuthorizationCache(for: bundleID)
+                }
+            }
+            let wakeToken = wsCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.invalidateAllAuthorizationCaches()
+            }
+            let screenWakeToken = wsCenter.addObserver(
+                forName: NSWorkspace.screensDidWakeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.invalidateAllAuthorizationCaches()
+            }
+            self.workspaceObservers = [termToken, wakeToken, screenWakeToken]
+        }
+
+        if let dnc = distributedNotificationCenter {
+            let unlockToken = dnc.addObserver(
+                forName: Notification.Name("com.apple.screenIsUnlocked"),
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.invalidateAllAuthorizationCaches()
+            }
+            self.distributedObservers = [unlockToken]
+        }
+    }
+
+    deinit {
+        if let wsCenter = workspaceNotificationCenter {
+            for token in workspaceObservers {
+                wsCenter.removeObserver(token)
+            }
+        }
+        if let dnc = distributedNotificationCenter {
+            for token in distributedObservers {
+                dnc.removeObserver(token)
+            }
+        }
     }
 
     public func automationPermissionStatus(for bundleIdentifier: String) -> AutomationPermissionStatus {
@@ -317,10 +379,17 @@ public final class AppleScriptExecutor: AppleScriptExecuting, @unchecked Sendabl
     }
 
     /// Invalidates the cached TCC authorization TTL for `bundleIdentifier` (e.g. if a live
-    /// AppleEvent subsequently returns `-1743`, `-1744`, or `-600`).
+    /// AppleEvent subsequently returns `-1743`, `-1744`, or `-600`, or the target app terminates).
     public func invalidateAuthorizationCache(for bundleIdentifier: String) {
         stateLock.withLock {
             _ = authorizedUntilByBundleID.removeValue(forKey: bundleIdentifier)
+        }
+    }
+
+    /// Invalidates all cached TCC authorization TTLs (e.g. on system wake or screen unlock).
+    public func invalidateAllAuthorizationCaches() {
+        stateLock.withLock {
+            authorizedUntilByBundleID.removeAll(keepingCapacity: true)
         }
     }
 
@@ -512,7 +581,7 @@ public final class AppleScriptExecutor: AppleScriptExecuting, @unchecked Sendabl
                     timeout: effectiveTimeout
                 )
             } catch let error as AppleScriptError {
-                if Self.isTCCPermissionError(error) {
+                if Self.shouldInvalidateAuthorizationCache(for: error) {
                     stateLock.withLock { _ = authorizedUntilByBundleID.removeValue(forKey: bundleID) }
                 }
                 throw error
@@ -546,11 +615,15 @@ public final class AppleScriptExecutor: AppleScriptExecuting, @unchecked Sendabl
                     }
                     return output
                 } catch let innerError as AppleScriptError {
-                    if Self.isTCCPermissionError(innerError) {
+                    if Self.shouldInvalidateAuthorizationCache(for: innerError) {
                         stateLock.withLock { _ = authorizedUntilByBundleID.removeValue(forKey: bundleID) }
                     }
                     throw innerError
                 }
+            }
+            if let bundleID = targetBundleIdentifier,
+               Self.shouldInvalidateAuthorizationCache(for: error) {
+                stateLock.withLock { _ = authorizedUntilByBundleID.removeValue(forKey: bundleID) }
             }
             throw error
         }
@@ -559,6 +632,15 @@ public final class AppleScriptExecutor: AppleScriptExecuting, @unchecked Sendabl
     private static func isTCCPermissionError(_ error: AppleScriptError) -> Bool {
         switch error {
         case .permissionDenied, .requiresUserConsent:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func shouldInvalidateAuthorizationCache(for error: AppleScriptError) -> Bool {
+        switch error {
+        case .permissionDenied, .requiresUserConsent, .applicationNotRunning:
             return true
         default:
             return false

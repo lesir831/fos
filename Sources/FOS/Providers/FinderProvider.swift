@@ -61,31 +61,35 @@ public struct FinderProvider: FileManagerProvider {
         }
 
         do {
-            let entries: [FolderEntry]
             if let directAEClient {
-                let records = try await directAEClient.queryFinderWindows(timeout: timeout)
-                entries = Self.parseDirectRecords(
-                    records,
-                    bundleIdentifier: Self.bundleIdentifier,
-                    fileSystem: fileSystem
-                )
-            } else {
-                let output = try await executor.execute(
-                    source: Self.appleScriptSource,
-                    targetBundleIdentifier: Self.bundleIdentifier,
-                    timeout: timeout
-                )
-                entries = Self.parseAppleScriptOutput(
-                    output,
-                    bundleIdentifier: Self.bundleIdentifier,
-                    fileSystem: fileSystem
-                )
+                let result = try await directAEClient.queryFinderWindowsResult(timeout: timeout)
+                switch result {
+                case .confirmedEmpty:
+                    return []
+                case .records(let records):
+                    return Self.parseDirectRecords(
+                        records,
+                        bundleIdentifier: Self.bundleIdentifier,
+                        fileSystem: fileSystem
+                    )
+                }
             }
+
+            let output = try await executor.execute(
+                source: Self.appleScriptSource,
+                targetBundleIdentifier: Self.bundleIdentifier,
+                timeout: timeout
+            )
+            let entries = Self.parseAppleScriptOutput(
+                output,
+                bundleIdentifier: Self.bundleIdentifier,
+                fileSystem: fileSystem
+            )
             if !entries.isEmpty {
                 return entries
             }
-            // Safety net: if AppleEvents returned 0 usable folders while Finder is running
-            // (e.g. unexpected target class or macOS scripting quirk), check AXUIElement.
+            // Safety net for legacy AppleScript path: if AppleScript returned 0 usable folders
+            // while Finder is running, check AXUIElement.
             return fetchViaAccessibility(instances: runningInstances)
         } catch is CancellationError {
             FOSLogger.providers.debug("Finder fetch cancelled")

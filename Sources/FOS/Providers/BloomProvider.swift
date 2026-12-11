@@ -21,19 +21,28 @@ public struct BloomProvider: FileManagerProvider {
     private let axReader: any AXFolderReading
     private let fileSystem: any FileSystemChecking
     private let timeout: TimeInterval
+    private let directAEClient: (any DirectAppleEventQuerying)?
 
     public init(
         executor: any AppleScriptExecuting = AppleScriptExecutor.shared,
         appQuery: any ApplicationQuerying = SystemApplicationQuery.shared,
         axReader: any AXFolderReading = SystemAXFolderReader.shared,
         fileSystem: any FileSystemChecking = SystemFileSystemChecker.shared,
-        timeout: TimeInterval = AppleScriptExecutor.defaultTimeout
+        timeout: TimeInterval = AppleScriptExecutor.defaultTimeout,
+        directAEClient: (any DirectAppleEventQuerying)? = nil
     ) {
         self.executor = executor
         self.appQuery = appQuery
         self.axReader = axReader
         self.fileSystem = fileSystem
         self.timeout = timeout
+        if let directAEClient {
+            self.directAEClient = directAEClient
+        } else if (executor as AnyObject) === AppleScriptExecutor.shared {
+            self.directAEClient = DirectAppleEventClient.shared
+        } else {
+            self.directAEClient = nil
+        }
     }
 
     public var isInstalled: Bool {
@@ -48,6 +57,40 @@ public struct BloomProvider: FileManagerProvider {
         let runningInstances = appQuery.runningInstances(bundleIdentifier: Self.bundleIdentifier)
         guard !runningInstances.isEmpty else {
             return []
+        }
+
+        // Fast zero-OSA Direct CoreServices AppleEvent path (avoids 120–190ms `/usr/bin/osascript` spawn).
+        if let directAEClient {
+            do {
+                if let directResult = try await directAEClient.queryBloomFoldersResult(timeout: timeout) {
+                    switch directResult {
+                    case .confirmedEmpty:
+                        return []
+                    case .records(let records):
+                        return Self.parseDirectRecords(
+                            records,
+                            bundleIdentifier: Self.bundleIdentifier,
+                            fileSystem: fileSystem
+                        )
+                    }
+                }
+            } catch is CancellationError {
+                FOSLogger.providers.debug("Bloom DirectAE fetch cancelled")
+                return []
+            } catch let error as AppleScriptError {
+                switch error {
+                case .cancelled, .applicationNotRunning:
+                    FOSLogger.providers.debug("Bloom DirectAE aborted without fallback: \(error.localizedDescription)")
+                    return []
+                case .permissionDenied, .requiresUserConsent, .timedOut:
+                    FOSLogger.providers.info("Bloom DirectAE unavailable (\(error.localizedDescription)); falling back to AXUIElement")
+                    return fetchViaAccessibility(instances: runningInstances)
+                case .compilationFailed, .executionFailed:
+                    FOSLogger.providers.info("Bloom DirectAE execution fallback (\(error.localizedDescription)); trying AppleScript compatibility scripts")
+                }
+            } catch {
+                FOSLogger.providers.info("Bloom DirectAE error (\(error.localizedDescription)); trying AppleScript compatibility scripts")
+            }
         }
 
         let scripts = [
@@ -121,6 +164,29 @@ public struct BloomProvider: FileManagerProvider {
     }
 
     // MARK: - Pure Parsers (Unit-Testable)
+
+    /// Converts direct CoreServices AppleEvent Bloom records into deduplicated, priority-ordered
+    /// `FolderEntry` items using identical local directory validation and ranking rules.
+    public static func parseDirectRecords(
+        _ records: [DirectBloomFolderRecord],
+        bundleIdentifier: String = BloomProvider.bundleIdentifier,
+        fileSystem: any FileSystemChecking = SystemFileSystemChecker.shared,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> [FolderEntry] {
+        guard !records.isEmpty else { return [] }
+        let us = ProviderWireFormat.fieldSeparator
+        let rs = ProviderWireFormat.recordSeparator
+        let encoded = records.map { rec in
+            let activeFlag = rec.isActive ? "1" : "0"
+            return "\(rec.windowIndex)\(us)\(activeFlag)\(us)\(rec.role)\(us)\(rec.rawLocation)\(us)\(rec.itemName ?? "")\(us)\(rec.windowTitle ?? "")"
+        }.joined(separator: rs)
+        return parseAppleScriptOutput(
+            encoded,
+            bundleIdentifier: bundleIdentifier,
+            fileSystem: fileSystem,
+            homeDirectory: homeDirectory
+        )
+    }
 
     /// Parses Bloom AppleScript output into deduplicated, priority-ordered `FolderEntry` items.
     ///
