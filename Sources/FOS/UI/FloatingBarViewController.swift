@@ -1,15 +1,19 @@
 import AppKit
 import Foundation
+import QuartzCore
 
 // MARK: - Floating Bar View Controller
 
-/// Pure AppKit coordinator composing FOS's quiet floating quick-jump bar (v3):
+/// Ultra-lean pure-AppKit coordinator composing FOS's floating quick-jump bar:
 ///
-/// `FOSFloatingSurfaceView` (Liquid Glass on macOS 26+, vibrancy on 14–15)
-/// -> `FloatingBarHeaderView` (52pt) -> `FloatingBarFilterStripView` (32pt) -> hairline
+/// `FOSFloatingSurfaceView` (`NSVisualEffectView(.popover)` vibrancy, ZERO `NSGlassEffectView`)
+/// -> `FloatingBarHeaderView` (52pt) -> `FloatingBarFilterStripView` (32pt) -> `CALayer` hairline
 /// -> collapsible slim `FOSInlineNoticeView` (permission, 30pt)
-/// -> `QuickJumpTableView` / calm empty state
-/// -> hairline -> persistent `30pt` `FloatingBarFooterView` (dialog context, hints, in-place toasts).
+/// -> `QuickJumpListView` (pooled manual-layout rows, ZERO `NSTableView`/`NSScrollView`) / calm empty state
+/// -> `CALayer` hairline -> persistent `34pt` `FloatingBarFooterView` (dialog context, hints, in-place toasts).
+///
+/// Uses 100% manual frame layout (zero Auto Layout constraints) and pure-CoreGraphics vector glyphs
+/// (zero SF Symbols / CoreSVG / CoreGlyphs) so resident daemon footprint stays strictly within 10–20 MB.
 @MainActor
 public final class FloatingBarViewController: NSViewController {
     // MARK: Callbacks
@@ -34,17 +38,19 @@ public final class FloatingBarViewController: NSViewController {
     public private(set) var isPermissionBannerVisible: Bool = false
     public private(set) var statusMessage: String?
     public private(set) var statusIsError: Bool = false
+    public private(set) var maxVisibleRows: Int = 8
 
-    private var hoveredRow: Int = -1
     private var currentQueryText: String = ""
 
     // MARK: Exposed Views & Subcomponents
 
     public var searchField: NSTextField { headerView.searchField }
-    public var resultsTableView: NSTableView { tableView }
-    public var resultsScrollView: NSScrollView { scrollView }
+    public var resultsListView: QuickJumpListView { listView }
 
-    let surfaceView = FOSFloatingSurfaceView(cornerRadius: FOSTheme.Metrics.panelCornerRadius)
+    let surfaceView = FOSFloatingSurfaceView(
+        cornerRadius: FOSTheme.Metrics.panelCornerRadius,
+        preferLiquidGlass: false
+    )
     let headerView = FloatingBarHeaderView()
     let filterStripView = FloatingBarFilterStripView()
     let footerView = FloatingBarFooterView()
@@ -54,18 +60,15 @@ public final class FloatingBarViewController: NSViewController {
         actionTitle: "授权"
     )
 
-    private let chromeDivider = FOSHairlineDivider(thickness: 0.5) { FOSTheme.floatingDividerColor }
-    private let noticeDivider = FOSHairlineDivider(thickness: 0.5) { FOSTheme.floatingDividerColor }
-    private let footerDivider = FOSHairlineDivider(thickness: 0.5) { FOSTheme.floatingDividerColor }
-
+    private let chromeDividerLayer = CALayer()
+    private let noticeDividerLayer = CALayer()
+    private let footerDividerLayer = CALayer()
     private let permissionBannerContainer = NSView()
-    private var permissionBannerHeightConstraint: NSLayoutConstraint?
 
-    private let scrollView = NSScrollView()
-    private let tableView = QuickJumpTableView()
+    private let listView = QuickJumpListView()
 
     let emptyStateView = NSView()
-    private let emptyIconView = NSImageView()
+    private let emptyIconView = LayerIconView()
     let emptyTitleLabel = NSTextField(labelWithString: "")
     let emptyActionButton = FOSHoverPillButton(
         style: .textLink(.controlAccentColor),
@@ -88,10 +91,26 @@ public final class FloatingBarViewController: NSViewController {
         surfaceView.onEffectiveAppearanceChanged = { [weak self] in
             self?.applyDynamicColors()
         }
+        surfaceView.onLayout = { [weak self] in
+            self?.layoutSubviews()
+        }
         applyDynamicColors()
+        layoutSubviews()
+    }
+
+    public override func viewDidLayout() {
+        super.viewDidLayout()
+        layoutSubviews()
     }
 
     // MARK: Public API
+
+    public func setMaxVisibleRows(_ rows: Int) {
+        let clamped = max(1, min(rows, QuickJumpListView.maxPoolCapacity))
+        guard clamped != maxVisibleRows else { return }
+        maxVisibleRows = clamped
+        listView.setMaxVisibleRows(clamped)
+    }
 
     public func setQueryText(_ query: String) {
         currentQueryText = query
@@ -116,47 +135,44 @@ public final class FloatingBarViewController: NSViewController {
 
         filterStripView.updateCounts(from: allEntries, favoritePaths: favoritePaths)
 
-        tableView.clearHover()
-        hoveredRow = -1
-        tableView.reloadData()
-
         let isEmpty = displayed.isEmpty
-        scrollView.isHidden = isEmpty
+        listView.isHidden = isEmpty
         emptyStateView.isHidden = !isEmpty
         footerView.setHasEntries(!isEmpty)
-        updateEmptyStateCopy()
 
-        setSelectedRow(selectedIndex, scrollToVisible: false)
+        listView.update(
+            entries: displayed,
+            favoritePaths: favoritePaths,
+            selectedRow: selectedIndex,
+            maxVisibleRows: maxVisibleRows
+        )
+
+        if isEmpty {
+            updateEmptyStateCopy()
+            layoutEmptyStateSubviews()
+        }
     }
 
     public func setSelectedRow(_ index: Int, scrollToVisible: Bool) {
-        guard !displayedEntries.isEmpty, index >= 0, index < displayedEntries.count else {
-            tableView.deselectAll(nil)
-            return
-        }
-        tableView.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
-        if scrollToVisible {
-            tableView.scrollRowToVisible(index)
-        }
-        refreshVisibleRowStates()
+        listView.setSelectedRow(index, scrollToVisible: scrollToVisible)
     }
 
     func setHoveredRowForTesting(_ row: Int) {
-        hoveredRow = row
-        refreshVisibleRowStates()
+        listView.setHoveredRow(row, animated: false)
     }
 
     public func updateFavoritePaths(_ paths: Set<String>, allEntries: [ScoredFolderEntry]? = nil) {
-        let preservedRow = tableView.selectedRow
+        let preservedRow = listView.selectedRow
         favoritePaths = paths
         if let allEntries {
             filterStripView.updateCounts(from: allEntries, favoritePaths: favoritePaths)
         }
-        tableView.reloadData()
-        if preservedRow >= 0, preservedRow < displayedEntries.count {
-            tableView.selectRowIndexes(IndexSet(integer: preservedRow), byExtendingSelection: false)
-        }
-        refreshVisibleRowStates()
+        listView.update(
+            entries: displayedEntries,
+            favoritePaths: favoritePaths,
+            selectedRow: preservedRow,
+            maxVisibleRows: maxVisibleRows
+        )
     }
 
     public func setActiveSourceFilter(_ filter: SourceFilter) {
@@ -174,7 +190,8 @@ public final class FloatingBarViewController: NSViewController {
         guard isPermissionBannerVisible != visible else { return }
         isPermissionBannerVisible = visible
         permissionBannerContainer.isHidden = !visible
-        permissionBannerHeightConstraint?.constant = visible ? FOSTheme.permissionBannerHeight : 0
+        noticeDividerLayer.isHidden = !visible
+        layoutSubviews()
         onPreferredHeightChanged?()
     }
 
@@ -222,184 +239,155 @@ public final class FloatingBarViewController: NSViewController {
         return total
     }
 
+    // MARK: Manual Layout
+
+    public func layoutSubviews() {
+        let w = surfaceView.bounds.width
+        let h = surfaceView.bounds.height
+        guard w > 0, h > 0 else { return }
+
+        let dividerH = Self.dividerThickness
+        let headerH = FOSTheme.searchHeaderHeight
+        let filterH = FOSTheme.filterStripHeight
+        let permH = isPermissionBannerVisible ? FOSTheme.permissionBannerHeight : 0
+        let footerH = FOSTheme.footerBarHeight
+
+        // Bottom-up AppKit coordinates inside surfaceView:
+        footerView.frame = NSRect(x: 0, y: 0, width: w, height: footerH)
+        footerView.layout()
+
+        let footerDividerY = footerH
+        let headerY = h - headerH
+        let filterY = headerY - filterH
+        let chromeDividerY = filterY - dividerH
+        let permY = chromeDividerY - permH
+
+        headerView.frame = NSRect(x: 0, y: headerY, width: w, height: headerH)
+        headerView.layout()
+
+        filterStripView.frame = NSRect(x: 0, y: filterY, width: w, height: filterH)
+        filterStripView.layout()
+
+        permissionBannerContainer.frame = NSRect(x: 0, y: permY, width: w, height: permH)
+        if isPermissionBannerVisible {
+            permissionNoticeView.frame = NSRect(x: 0, y: dividerH, width: w, height: max(0, permH - dividerH))
+            permissionNoticeView.layout()
+        }
+
+        let contentBottomY = footerDividerY + dividerH
+        let contentHeight = max(0, permY - contentBottomY)
+        let contentFrame = NSRect(x: 0, y: contentBottomY, width: w, height: contentHeight)
+        listView.frame = contentFrame
+        listView.layout()
+
+        emptyStateView.frame = contentFrame
+        layoutEmptyStateSubviews()
+
+        let inset = FOSTheme.Metrics.floatingContentInset
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        chromeDividerLayer.frame = CGRect(x: 0, y: chromeDividerY, width: w, height: dividerH)
+        noticeDividerLayer.frame = CGRect(x: inset, y: permY, width: max(0, w - inset * 2), height: dividerH)
+        footerDividerLayer.frame = CGRect(x: 0, y: footerDividerY, width: w, height: dividerH)
+        CATransaction.commit()
+    }
+
+    private func layoutEmptyStateSubviews() {
+        let w = emptyStateView.bounds.width
+        let h = emptyStateView.bounds.height
+        guard w > 0, h > 0 else { return }
+
+        let iconSide: CGFloat = 26
+        let titleSize = emptyTitleLabel.intrinsicContentSize
+        let titleW = min(max(0, w - 40), ceil(titleSize.width))
+        let titleH = max(17, ceil(titleSize.height))
+        let btnW = min(max(0, w - 40), ceil(emptyActionButton.intrinsicContentSize.width))
+        let btnH: CGFloat = 22
+
+        let gapIconToTitle: CGFloat = 8
+        let gapTitleToBtn: CGFloat = 4
+        let totalH = iconSide + gapIconToTitle + titleH + gapTitleToBtn + btnH
+        let bottomY = ((h - totalH) / 2.0 - 1.0).rounded()
+
+        // Bottom-up AppKit coordinates: button at bottom, title above it, icon on top.
+        emptyActionButton.frame = NSRect(
+            x: ((w - btnW) / 2.0).rounded(),
+            y: bottomY,
+            width: btnW,
+            height: btnH
+        )
+        let titleY = bottomY + btnH + gapTitleToBtn
+        emptyTitleLabel.frame = NSRect(
+            x: ((w - titleW) / 2.0).rounded(),
+            y: titleY,
+            width: titleW,
+            height: titleH
+        )
+        let iconY = titleY + titleH + gapIconToTitle
+        emptyIconView.frame = NSRect(
+            x: ((w - iconSide) / 2.0).rounded(),
+            y: iconY,
+            width: iconSide,
+            height: iconSide
+        )
+    }
+
     // MARK: UI Construction
 
     private func buildUI() {
-        buildPermissionNoticeSlot()
-        buildResultsArea()
-        buildEmptyStateView()
-
-        surfaceView.addSubview(headerView)
-        surfaceView.addSubview(filterStripView)
-        surfaceView.addSubview(chromeDivider)
-        surfaceView.addSubview(permissionBannerContainer)
-        surfaceView.addSubview(scrollView)
-        surfaceView.addSubview(emptyStateView)
-        surfaceView.addSubview(footerDivider)
-        surfaceView.addSubview(footerView)
-
-        let permHeight = permissionBannerContainer.heightAnchor.constraint(equalToConstant: 0)
-        permissionBannerHeightConstraint = permHeight
-
-        NSLayoutConstraint.activate([
-            // Search header (52pt)
-            headerView.topAnchor.constraint(equalTo: surfaceView.topAnchor),
-            headerView.leadingAnchor.constraint(equalTo: surfaceView.leadingAnchor),
-            headerView.trailingAnchor.constraint(equalTo: surfaceView.trailingAnchor),
-
-            // Quiet source filter strip (32pt), grouped with the search field (no divider between)
-            filterStripView.topAnchor.constraint(equalTo: headerView.bottomAnchor),
-            filterStripView.leadingAnchor.constraint(equalTo: surfaceView.leadingAnchor),
-            filterStripView.trailingAnchor.constraint(equalTo: surfaceView.trailingAnchor),
-
-            // Single hairline under the query chrome
-            chromeDivider.topAnchor.constraint(equalTo: filterStripView.bottomAnchor),
-            chromeDivider.leadingAnchor.constraint(equalTo: surfaceView.leadingAnchor),
-            chromeDivider.trailingAnchor.constraint(equalTo: surfaceView.trailingAnchor),
-            chromeDivider.heightAnchor.constraint(equalToConstant: Self.dividerThickness),
-
-            // Collapsible slim permission notice (0pt or 30pt)
-            permissionBannerContainer.topAnchor.constraint(equalTo: chromeDivider.bottomAnchor),
-            permissionBannerContainer.leadingAnchor.constraint(equalTo: surfaceView.leadingAnchor),
-            permissionBannerContainer.trailingAnchor.constraint(equalTo: surfaceView.trailingAnchor),
-            permHeight,
-
-            // Results
-            scrollView.topAnchor.constraint(equalTo: permissionBannerContainer.bottomAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: surfaceView.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: surfaceView.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: footerDivider.topAnchor),
-
-            emptyStateView.topAnchor.constraint(equalTo: permissionBannerContainer.bottomAnchor),
-            emptyStateView.leadingAnchor.constraint(equalTo: surfaceView.leadingAnchor),
-            emptyStateView.trailingAnchor.constraint(equalTo: surfaceView.trailingAnchor),
-            emptyStateView.bottomAnchor.constraint(equalTo: footerDivider.topAnchor),
-
-            footerDivider.leadingAnchor.constraint(equalTo: surfaceView.leadingAnchor),
-            footerDivider.trailingAnchor.constraint(equalTo: surfaceView.trailingAnchor),
-            footerDivider.bottomAnchor.constraint(equalTo: footerView.topAnchor),
-            footerDivider.heightAnchor.constraint(equalToConstant: Self.dividerThickness),
-
-            // Persistent footer (30pt)
-            footerView.leadingAnchor.constraint(equalTo: surfaceView.leadingAnchor),
-            footerView.trailingAnchor.constraint(equalTo: surfaceView.trailingAnchor),
-            footerView.bottomAnchor.constraint(equalTo: surfaceView.bottomAnchor)
-        ])
-    }
-
-    private func buildPermissionNoticeSlot() {
         permissionBannerContainer.wantsLayer = true
         permissionBannerContainer.layer?.masksToBounds = true
         permissionBannerContainer.isHidden = true
-        permissionBannerContainer.translatesAutoresizingMaskIntoConstraints = false
-
         permissionNoticeView.onAction = { [weak self] in
             self?.onOpenAccessibilitySettings?()
         }
         permissionNoticeView.actionButton.toolTip = "打开 系统设置 › 隐私与安全性 › 辅助功能"
         permissionBannerContainer.addSubview(permissionNoticeView)
-        permissionBannerContainer.addSubview(noticeDivider)
 
-        // Pin top + fixed height (never the bottom) so collapsing the slot to 0pt is conflict-free.
-        let inset = FOSTheme.Metrics.floatingContentInset
-        NSLayoutConstraint.activate([
-            permissionNoticeView.leadingAnchor.constraint(equalTo: permissionBannerContainer.leadingAnchor),
-            permissionNoticeView.trailingAnchor.constraint(equalTo: permissionBannerContainer.trailingAnchor),
-            permissionNoticeView.topAnchor.constraint(equalTo: permissionBannerContainer.topAnchor),
-            permissionNoticeView.heightAnchor.constraint(equalToConstant: FOSTheme.permissionBannerHeight - Self.dividerThickness),
-
-            noticeDivider.topAnchor.constraint(equalTo: permissionNoticeView.bottomAnchor),
-            noticeDivider.leadingAnchor.constraint(equalTo: permissionBannerContainer.leadingAnchor, constant: inset),
-            noticeDivider.trailingAnchor.constraint(equalTo: permissionBannerContainer.trailingAnchor, constant: -inset),
-            noticeDivider.heightAnchor.constraint(equalToConstant: Self.dividerThickness)
-        ])
-    }
-
-    private func buildResultsArea() {
-        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("FOSFolderColumn"))
-        column.resizingMask = .autoresizingMask
-
-        tableView.addTableColumn(column)
-        tableView.style = .plain
-        tableView.headerView = nil
-        tableView.rowHeight = FOSTheme.rowHeight
-        tableView.intercellSpacing = NSSize(width: 0, height: FOSTheme.rowVerticalSpacing)
-        tableView.backgroundColor = .clear
-        tableView.selectionHighlightStyle = .none
-        tableView.focusRingType = .none
-        tableView.allowsEmptySelection = true
-        tableView.allowsMultipleSelection = false
-        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-        tableView.delegate = self
-        tableView.dataSource = self
-        tableView.onHoverRowChanged = { [weak self] row in
-            self?.hoveredRow = row
-        }
-        tableView.onRowClicked = { [weak self] row in
+        listView.onRowClicked = { [weak self] row in
             guard let self, row >= 0, row < self.displayedEntries.count else { return }
             self.onSelectionChanged?(row)
             self.onEntryActivated?(self.displayedEntries[row].entry)
         }
+        listView.onToggleFavorite = { [weak self] url in
+            self?.onToggleFavorite?(url)
+        }
 
-        scrollView.documentView = tableView
-        scrollView.drawsBackground = false
-        scrollView.borderType = .noBorder
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.scrollerStyle = .overlay
-        scrollView.autohidesScrollers = true
-        scrollView.automaticallyAdjustsContentInsets = false
-        scrollView.contentInsets = NSEdgeInsets(
-            top: FOSTheme.listVerticalPadding,
-            left: 0,
-            bottom: FOSTheme.listVerticalPadding,
-            right: 0
-        )
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        buildEmptyStateView()
+
+        surfaceView.addSubview(headerView)
+        surfaceView.addSubview(filterStripView)
+        surfaceView.addSubview(permissionBannerContainer)
+        surfaceView.addSubview(listView)
+        surfaceView.addSubview(emptyStateView)
+        surfaceView.addSubview(footerView)
+
+        noticeDividerLayer.isHidden = true
+        for divider in [chromeDividerLayer, noticeDividerLayer, footerDividerLayer] {
+            divider.zPosition = 20
+            surfaceView.layer?.addSublayer(divider)
+        }
     }
 
     private func buildEmptyStateView() {
         emptyStateView.wantsLayer = true
         emptyStateView.layer?.masksToBounds = true
         emptyStateView.isHidden = true
-        emptyStateView.translatesAutoresizingMaskIntoConstraints = false
 
-        emptyIconView.imageScaling = .scaleProportionallyDown
         emptyIconView.setAccessibilityElement(false)
-        emptyIconView.translatesAutoresizingMaskIntoConstraints = false
 
         emptyTitleLabel.font = NSFont.systemFont(ofSize: 13, weight: .regular)
         emptyTitleLabel.textColor = .secondaryLabelColor
         emptyTitleLabel.alignment = .center
         emptyTitleLabel.lineBreakMode = .byTruncatingTail
-        emptyTitleLabel.setContentHuggingPriority(.required, for: .vertical)
-        emptyTitleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
-        emptyTitleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         emptyActionButton.pillCornerRadius = 6
         emptyActionButton.target = self
         emptyActionButton.action = #selector(handleEmptyActionClicked)
-        emptyActionButton.heightAnchor.constraint(equalToConstant: 22).isActive = true
 
-        let emptyStack = NSStackView(views: [emptyIconView, emptyTitleLabel, emptyActionButton])
-        emptyStack.orientation = .vertical
-        emptyStack.alignment = .centerX
-        emptyStack.spacing = 8
-        emptyStack.setCustomSpacing(4, after: emptyTitleLabel)
-        emptyStack.setHuggingPriority(.required, for: .vertical)
-        emptyStack.translatesAutoresizingMaskIntoConstraints = false
-
-        emptyStateView.addSubview(emptyStack)
-
-        NSLayoutConstraint.activate([
-            emptyIconView.widthAnchor.constraint(equalToConstant: 26),
-            emptyIconView.heightAnchor.constraint(equalToConstant: 26),
-
-            emptyStack.leadingAnchor.constraint(greaterThanOrEqualTo: emptyStateView.leadingAnchor, constant: 20),
-            emptyStack.trailingAnchor.constraint(lessThanOrEqualTo: emptyStateView.trailingAnchor, constant: -20),
-            emptyStack.centerXAnchor.constraint(equalTo: emptyStateView.centerXAnchor),
-            emptyStack.centerYAnchor.constraint(equalTo: emptyStateView.centerYAnchor, constant: -1)
-        ])
+        emptyStateView.addSubview(emptyIconView)
+        emptyStateView.addSubview(emptyTitleLabel)
+        emptyStateView.addSubview(emptyActionButton)
 
         updateEmptyStateCopy()
     }
@@ -428,51 +416,44 @@ public final class FloatingBarViewController: NSViewController {
     // MARK: Appearance & Visual Helpers
 
     private func applyDynamicColors() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dividerColor = FOSTheme.floatingDividerColor.cgColor
+            chromeDividerLayer.backgroundColor = dividerColor
+            noticeDividerLayer.backgroundColor = dividerColor
+            footerDividerLayer.backgroundColor = dividerColor
+        }
+        CATransaction.commit()
+
         headerView.refreshAppearance()
         footerView.refreshAppearance()
+        permissionNoticeView.viewDidChangeEffectiveAppearance()
         updateEmptyStateCopy()
-        refreshVisibleRowStates()
+        listView.refreshAppearance()
     }
 
     private func updateEmptyStateCopy() {
         let trimmedQuery = currentQueryText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let symbolName: String
+        let glyph: FOSVectorGlyph
         if !trimmedQuery.isEmpty {
-            symbolName = "magnifyingglass"
+            glyph = .magnifyingGlass
             emptyTitleLabel.stringValue = "没有匹配「\(trimmedQuery)」的文件夹"
             emptyActionButton.setPillTitle("清除搜索")
         } else if activeSourceFilter != .all {
-            symbolName = "line.3.horizontal.decrease.circle"
+            glyph = .filterCircle
             emptyTitleLabel.stringValue = "「\(activeSourceFilter.title)」中没有已打开的文件夹"
             emptyActionButton.setPillTitle("显示全部")
         } else {
-            symbolName = "folder"
+            glyph = .folderOutline
             emptyTitleLabel.stringValue = "未发现已打开的文件夹"
             emptyActionButton.setPillTitle("添加常用文件夹…")
         }
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
-            emptyIconView.image = FOSTheme.symbolImage(
-                symbolName,
-                pointSize: 22,
-                weight: .light,
-                tintColor: .tertiaryLabelColor
-            )
+            emptyIconView.cgImage = glyph.cgImage(size: 26, tintColor: .tertiaryLabelColor)
         }
-    }
-
-    private func refreshVisibleRowStates() {
-        let selectedRow = tableView.selectedRow
-        tableView.enumerateAvailableRowViews { [weak self] rowView, row in
-            guard let self else { return }
-            let isSelected = (row == selectedRow)
-            let isHovered = (row == self.hoveredRow)
-            if let folderRow = rowView as? FolderTableRowView {
-                folderRow.isHovered = isHovered
-                folderRow.updateCapsuleAppearance(animated: false)
-            }
-            if let cell = rowView.view(atColumn: 0) as? FolderCellView {
-                cell.setRowInteractiveState(isSelected: isSelected, isHovered: isHovered, animated: false)
-            }
+        if !emptyStateView.isHidden {
+            layoutEmptyStateSubviews()
         }
     }
 
@@ -485,56 +466,6 @@ public final class FloatingBarViewController: NSViewController {
             onSelectSourceFilter?(.all)
         } else {
             onPreferencesRequested?()
-        }
-    }
-}
-
-// MARK: - NSTableViewDataSource & NSTableViewDelegate
-
-extension FloatingBarViewController: NSTableViewDataSource, NSTableViewDelegate {
-    public func numberOfRows(in tableView: NSTableView) -> Int {
-        displayedEntries.count
-    }
-
-    public func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        FolderTableRowView()
-    }
-
-    public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard row >= 0, row < displayedEntries.count else { return nil }
-        let scored = displayedEntries[row]
-
-        let cell: FolderCellView
-        if let reused = tableView.makeView(withIdentifier: FolderCellView.reuseIdentifier, owner: self) as? FolderCellView {
-            cell = reused
-        } else {
-            cell = FolderCellView()
-        }
-
-        let isFav = favoritePaths.contains(scored.entry.path) || scored.entry.source == .favorite
-        let isSelected = (row == tableView.selectedRow)
-        let isHovered = (row == hoveredRow)
-
-        cell.configure(
-            with: scored,
-            rowIndex: row,
-            isFavorite: isFav,
-            isSelected: isSelected,
-            isHovered: isHovered
-        )
-        cell.onToggleFavorite = { [weak self] url in
-            self?.onToggleFavorite?(url)
-        }
-        cell.onActivateEntry = { [weak self] entry in
-            self?.onEntryActivated?(entry)
-        }
-        return cell
-    }
-
-    public func tableViewSelectionDidChange(_ notification: Notification) {
-        refreshVisibleRowStates()
-        if tableView.selectedRow >= 0 {
-            onSelectionChanged?(tableView.selectedRow)
         }
     }
 }

@@ -310,7 +310,9 @@ final class HelperIPCTests: XCTestCase {
         XCTAssertTrue(deps.dialogTracker is DialogMonitor)
         XCTAssertTrue(deps.dialogNavigator is DialogNavigator)
         XCTAssertTrue(deps.folderAggregator is ProviderAggregator)
-        XCTAssertTrue(deps.quickJumpBar is OutOfProcessQuickJumpBarController)
+        // Floating bar runs in-process via the ultra-lean pure-AppKit controller for ~2-5ms popup latency,
+        // while heavyweight rare surfaces (Status Menu & Preferences) stay isolated out-of-process.
+        XCTAssertTrue(deps.quickJumpBar is QuickJumpBarController)
         XCTAssertTrue(deps.statusBar is OutOfProcessStatusBarController)
         XCTAssertTrue(deps.preferences is OutOfProcessPreferencesController)
     }

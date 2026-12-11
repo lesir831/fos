@@ -299,13 +299,7 @@ final class FloatingBarUITests: XCTestCase {
         let controller = makeController(accessibilityTrusted: false)
         defer { controller.hide() }
 
-        let tableView = controller.viewController.resultsTableView
-        let scrollView = controller.viewController.resultsScrollView
-
-        XCTAssertEqual(tableView.style, .plain)
-        XCTAssertEqual(tableView.effectiveStyle, .plain)
-        XCTAssertEqual(tableView.rowHeight, 44)
-        XCTAssertEqual(tableView.intercellSpacing.height, 2)
+        let listView = controller.viewController.resultsListView
 
         // Case A: 1 row + permission banner visible + inline status toast.
         controller.show(attachedTo: makeDialog(), entries: makeEntries(count: 1), query: "")
@@ -313,21 +307,24 @@ final class FloatingBarUITests: XCTestCase {
         controller.setStatusMessage("正在跳转至 fos…", isError: false)
         controller.panel.layoutIfNeeded()
 
-        let singleRowRect = tableView.rect(ofRow: 0)
-        XCTAssertEqual(singleRowRect.minY, 0, accuracy: 0.5)
-        XCTAssertEqual(singleRowRect.height, 46, accuracy: 0.5)
-        let singleInScroll = scrollView.convert(singleRowRect, from: tableView)
-        XCTAssertGreaterThanOrEqual(singleInScroll.minY, scrollView.bounds.minY - 0.5)
-        XCTAssertLessThanOrEqual(singleInScroll.maxY, scrollView.bounds.maxY + 0.5)
+        guard let singleRowRect = listView.rectForVisibleEntry(at: 0) else {
+            return XCTFail("Expected visible row 0")
+        }
+        XCTAssertEqual(singleRowRect.minY, FOSTheme.listVerticalPadding, accuracy: 0.5)
+        XCTAssertEqual(singleRowRect.height, FOSTheme.rowHeight, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(singleRowRect.minY, listView.bounds.minY - 0.5)
+        XCTAssertLessThanOrEqual(singleRowRect.maxY, listView.bounds.maxY + 0.5)
 
         // Case B: 6 rows + permission banner visible.
         controller.updateEntries(makeEntries(count: 6))
         controller.panel.layoutIfNeeded()
 
-        let firstWithBanner = scrollView.convert(tableView.rect(ofRow: 0), from: tableView)
-        let lastWithBanner = scrollView.convert(tableView.rect(ofRow: 5), from: tableView)
-        XCTAssertGreaterThanOrEqual(firstWithBanner.minY, scrollView.bounds.minY - 0.5)
-        XCTAssertLessThanOrEqual(lastWithBanner.maxY, scrollView.bounds.maxY + 0.5)
+        guard let firstWithBanner = listView.rectForVisibleEntry(at: 0),
+              let lastWithBanner = listView.rectForVisibleEntry(at: 5) else {
+            return XCTFail("Expected visible rows 0..5")
+        }
+        XCTAssertGreaterThanOrEqual(firstWithBanner.minY, listView.bounds.minY - 0.5)
+        XCTAssertLessThanOrEqual(lastWithBanner.maxY, listView.bounds.maxY + 0.5)
 
         // Case C: Collapse permission banner while keeping 6 rows — height drops by exact permissionBannerHeight, zero clipping.
         let heightWithBanner = controller.panel.frame.height
@@ -335,10 +332,12 @@ final class FloatingBarUITests: XCTestCase {
         controller.panel.layoutIfNeeded()
         XCTAssertEqual(controller.panel.frame.height, heightWithBanner - FOSTheme.permissionBannerHeight, accuracy: 0.5)
 
-        let firstNoBanner = scrollView.convert(tableView.rect(ofRow: 0), from: tableView)
-        let lastNoBanner = scrollView.convert(tableView.rect(ofRow: 5), from: tableView)
-        XCTAssertGreaterThanOrEqual(firstNoBanner.minY, scrollView.bounds.minY - 0.5)
-        XCTAssertLessThanOrEqual(lastNoBanner.maxY, scrollView.bounds.maxY + 0.5)
+        guard let firstNoBanner = listView.rectForVisibleEntry(at: 0),
+              let lastNoBanner = listView.rectForVisibleEntry(at: 5) else {
+            return XCTFail("Expected visible rows 0..5 without banner")
+        }
+        XCTAssertGreaterThanOrEqual(firstNoBanner.minY, listView.bounds.minY - 0.5)
+        XCTAssertLessThanOrEqual(lastNoBanner.maxY, listView.bounds.maxY + 0.5)
 
         // Case D: Compact width (460pt) and empty state layout cleanly without constraint ambiguity.
         settings.barWidthMode = .compact
@@ -358,14 +357,14 @@ final class FloatingBarUITests: XCTestCase {
         controller.show(attachedTo: makeDialog(), entries: entries, query: "")
         controller.panel.layoutIfNeeded()
 
-        // Move selection to row 1 and verify FolderTableRowView capsule geometry.
+        // Move selection to row 1 and verify pooled FolderCellView capsule geometry.
         controller.moveSelectionDown()
         XCTAssertEqual(controller.selectedIndex, 1)
-        XCTAssertEqual(controller.viewController.resultsTableView.selectedRow, 1)
+        XCTAssertEqual(controller.viewController.resultsListView.selectedRow, 1)
 
         for appearanceName in [NSAppearance.Name.aqua, .darkAqua] {
             controller.panel.appearance = NSAppearance(named: appearanceName)
-            if let rowView = controller.viewController.resultsTableView.rowView(atRow: 1, makeIfNecessary: true) as? FolderTableRowView {
+            if let rowView = controller.viewController.resultsListView.visibleRowView(forEntryIndex: 1) {
                 rowView.layoutSubtreeIfNeeded()
                 rowView.viewDidChangeEffectiveAppearance()
                 XCTAssertTrue(rowView.isSelected)
@@ -375,15 +374,15 @@ final class FloatingBarUITests: XCTestCase {
                 XCTAssertEqual(rowView.capsuleBorderWidth, 0, "\(appearanceName.rawValue)")
                 XCTAssertEqual(rowView.capsuleFrame.minX, FOSTheme.Metrics.rowHorizontalInset, accuracy: 0.5)
             } else {
-                XCTFail("Expected FolderTableRowView at row 1")
+                XCTFail("Expected pooled FolderCellView at row 1")
             }
         }
 
         // Updating favoritePaths preserves selected row 1.
         controller.updateFavoritePaths(["/Users/test/Documents/设计文档"])
         XCTAssertEqual(controller.selectedIndex, 1)
-        XCTAssertEqual(controller.viewController.resultsTableView.selectedRow, 1)
-        let rowAfterFav = controller.viewController.resultsTableView.rowView(atRow: 1, makeIfNecessary: true)
+        XCTAssertEqual(controller.viewController.resultsListView.selectedRow, 1)
+        let rowAfterFav = controller.viewController.resultsListView.visibleRowView(forEntryIndex: 1)
         XCTAssertEqual(rowAfterFav?.isSelected, true)
 
         let cell = FolderCellView(frame: NSRect(x: 0, y: 0, width: 560, height: FOSTheme.rowHeight))
@@ -476,18 +475,15 @@ final class FloatingBarUITests: XCTestCase {
         XCTAssertFalse(header.isLoading)
 
         // Embedded NSControl hit-test ancestor guard works for direct buttons and nested subviews.
-        if let quickTable = controller.viewController.resultsTableView as? QuickJumpTableView {
-            let nestedLabel = NSTextField(labelWithString: "inner")
-            let button = FOSHoverPillButton(style: .iconOnly)
-            button.addSubview(nestedLabel)
-            XCTAssertTrue(quickTable.isInsideEmbeddedControl(button))
-            XCTAssertTrue(quickTable.isInsideEmbeddedControl(nestedLabel))
+        let quickList = controller.viewController.resultsListView
+        let nestedLabel = NSTextField(labelWithString: "inner")
+        let button = FOSHoverPillButton(style: .iconOnly)
+        button.addSubview(nestedLabel)
+        XCTAssertTrue(quickList.isInsideEmbeddedControl(button))
+        XCTAssertTrue(quickList.isInsideEmbeddedControl(nestedLabel))
 
-            let plainView = NSView()
-            XCTAssertFalse(quickTable.isInsideEmbeddedControl(plainView))
-        } else {
-            XCTFail("Expected resultsTableView to be QuickJumpTableView")
-        }
+        let plainView = NSView()
+        XCTAssertFalse(quickList.isInsideEmbeddedControl(plainView))
 
         // IME guard blocks non-Command navigation while marked text is active, but permits Command shortcuts.
         controller.focusSearchField()
@@ -627,11 +623,7 @@ final class FloatingBarUITests: XCTestCase {
                     assertOwnedSubtreeUnambiguous(ownedRoot, context: "width=\(width) appearance=\(appearanceName.rawValue)")
                 }
 
-                if let rowView = controller.viewController.resultsTableView.rowView(atRow: 0, makeIfNecessary: true) {
-                    rowView.layoutSubtreeIfNeeded()
-                    XCTAssertFalse(rowView.hasAmbiguousLayout)
-                }
-                if let cell = controller.viewController.resultsTableView.view(atColumn: 0, row: 0, makeIfNecessary: true) as? FolderCellView {
+                if let cell = controller.viewController.resultsListView.visibleRowView(forEntryIndex: 0) {
                     cell.layoutSubtreeIfNeeded()
                     assertOwnedSubtreeUnambiguous(cell, context: "FolderCellView width=\(width) appearance=\(appearanceName.rawValue)")
                 }
@@ -859,7 +851,7 @@ final class FloatingBarUITests: XCTestCase {
 
         controller.panel.layoutIfNeeded()
         vc.view.layoutSubtreeIfNeeded()
-        vc.resultsTableView.layoutSubtreeIfNeeded()
+        vc.resultsListView.layoutSubtreeIfNeeded()
 
         let rootView = vc.view
         XCTAssertEqual(rootView.bounds.width, panelWidth, accuracy: 0.5)
@@ -924,19 +916,17 @@ final class FloatingBarUITests: XCTestCase {
         var keycapMaxXs: [CGFloat] = []
 
         for row in 0..<mixedEntries.count {
-            guard let rowView = vc.resultsTableView.rowView(atRow: row, makeIfNecessary: true) as? FolderTableRowView,
-                  let cell = vc.resultsTableView.view(atColumn: 0, row: row, makeIfNecessary: true) as? FolderCellView else {
-                XCTFail("Missing rowView or cell at row \(row)")
+            guard let cell = vc.resultsListView.visibleRowView(forEntryIndex: row) else {
+                XCTFail("Missing pooled FolderCellView at row \(row)")
                 return
             }
-            rowView.layoutSubtreeIfNeeded()
             cell.layoutSubtreeIfNeeded()
 
             // Source icons must never be polluted by .recent or .favorite on live manager rows
             XCTAssertEqual(cell.sourceIconsView.kinds, expectedKindsByRow[row], "Row \(row) source kinds")
 
             // Selection/hover capsule symmetric [8, width - 8]
-            let capsuleInRoot = rowView.convert(rowView.capsuleFrame, to: rootView)
+            let capsuleInRoot = cell.convert(cell.capsuleFrame, to: rootView)
             XCTAssertEqual(capsuleInRoot.minX, 8.0, accuracy: 0.5, "Row \(row) capsule minX")
             XCTAssertEqual(capsuleInRoot.maxX, panelWidth - 8.0, accuracy: 0.5, "Row \(row) capsule maxX")
 
@@ -992,5 +982,149 @@ final class FloatingBarUITests: XCTestCase {
         for (row, maxX) in keycapMaxXs.enumerated() {
             XCTAssertEqual(maxX, panelWidth - 16.0, accuracy: 0.5, "Row \(row) keycap maxX")
         }
+    }
+
+    // MARK: - 10. Pooled Virtual Scrolling, Instant 1-Frame Show, Zero SF Symbols & Async Icons
+
+    func testPooledVirtualScrollingBoundsRowAllocationAndSupportsKeyboardAndOffsetScrolling() {
+        settings.maxVisibleRows = 6
+        let controller = makeController()
+        defer { controller.reclaimIdleResources() }
+
+        let entries = makeEntries(count: 25)
+        controller.show(attachedTo: makeDialog(), entries: entries, query: "")
+        controller.panel.layoutIfNeeded()
+
+        let listView = controller.viewController.resultsListView
+        // Pool size is strictly bounded to maxVisibleRows (6), never allocating 25 views!
+        XCTAssertEqual(listView.visibleSlotCount, 6)
+        XCTAssertEqual(listView.pooledRowViewCount, 6)
+        XCTAssertEqual(listView.scrollOffset, 0)
+        XCTAssertNotNil(listView.visibleRowView(forEntryIndex: 0))
+        XCTAssertNotNil(listView.visibleRowView(forEntryIndex: 5))
+        XCTAssertNil(listView.visibleRowView(forEntryIndex: 6))
+
+        // Stepping down with keyboard past slot 5 scrolls virtual window without expanding pool.
+        for _ in 0..<8 {
+            controller.moveSelectionDown()
+        }
+        XCTAssertEqual(controller.selectedIndex, 8)
+        XCTAssertEqual(listView.selectedRow, 8)
+        XCTAssertEqual(listView.scrollOffset, 3)
+        XCTAssertEqual(listView.pooledRowViewCount, 6)
+        XCTAssertNil(listView.visibleRowView(forEntryIndex: 2))
+        XCTAssertEqual(listView.visibleRowView(forEntryIndex: 8)?.isSelected, true)
+
+        // Direct scroll offset clamping and wrap-up to last entry.
+        listView.setScrollOffset(999)
+        XCTAssertEqual(listView.scrollOffset, 19)
+        XCTAssertNotNil(listView.visibleRowView(forEntryIndex: 24))
+        XCTAssertNil(listView.visibleRowView(forEntryIndex: 18))
+
+        controller.setSourceFilter(.all)
+        controller.moveSelectionUp()
+        XCTAssertEqual(controller.selectedIndex, 7)
+        XCTAssertEqual(listView.scrollOffset, 7)
+        XCTAssertEqual(listView.visibleRowView(forEntryIndex: 7)?.isSelected, true)
+
+        // Tab / Shift+Tab filter cycling works cleanly.
+        controller.cycleSourceFilter(forward: true)
+        XCTAssertEqual(controller.activeSourceFilter, .finder)
+        controller.cycleSourceFilter(forward: false)
+        XCTAssertEqual(controller.activeSourceFilter, .all)
+    }
+
+    func testInstantOneFrameShowAlphaOneAndLazyFieldEditorWithoutLiquidGlassOrSFSymbols() {
+        let controller = makeController()
+        defer { controller.reclaimIdleResources() }
+
+        controller.prewarmOffscreen()
+        XCTAssertTrue(controller.isPanelLoaded)
+        XCTAssertFalse(controller.isVisible)
+        XCTAssertNil(
+            controller.panel.fieldEditor(false, for: controller.viewController.searchField),
+            "Pre-warming must never eagerly allocate TransparentFieldEditor"
+        )
+
+        // Floating bar MUST use vibrancy (NSVisualEffectView), NEVER NSGlassEffectView.
+        let vc = controller.viewController
+        XCTAssertFalse(vc.surfaceView.usesLiquidGlass)
+        XCTAssertTrue(vc.surfaceView.subviews.contains { $0 is NSVisualEffectView })
+
+        // Show must immediately present at alphaValue == 1.0 (zero 130ms fade-in from 0.01).
+        controller.show(attachedTo: makeDialog(), entries: makeEntries(count: 4), query: "")
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertEqual(controller.panel.alphaValue, 1.0, accuracy: 0.001)
+        XCTAssertNil(
+            controller.panel.fieldEditor(false, for: vc.searchField),
+            "Initial non-activating show must keep TransparentFieldEditor lazy until focused"
+        )
+
+        // Verify floating bar icons are pure-CoreGraphics rasterized bitmaps (ZERO SF Symbols).
+        func assertPureBitmapIcon(_ image: NSImage?, label: String) {
+            guard let image else {
+                XCTFail("Expected non-nil vector bitmap image for \(label)")
+                return
+            }
+            XCTAssertFalse(image.representations.isEmpty, "\(label) should have a bitmap representation")
+            for rep in image.representations {
+                let repClass = NSStringFromClass(type(of: rep))
+                XCTAssertFalse(
+                    repClass.contains("Symbol"),
+                    "\(label) must not use SF Symbol representation (got \(repClass))"
+                )
+            }
+        }
+
+        assertPureBitmapIcon(vc.headerView.searchIconImageView.image, label: "header magnifier")
+        assertPureBitmapIcon(vc.headerView.refreshControl.image, label: "header refresh")
+        assertPureBitmapIcon(vc.headerView.preferencesControl.image, label: "header gear")
+        if let row0 = vc.resultsListView.visibleRowView(forEntryIndex: 0) {
+            assertPureBitmapIcon(row0.favoriteStarButton.image, label: "row favorite star")
+        } else {
+            XCTFail("Expected row 0")
+        }
+
+        for glyph in FOSVectorGlyph.allCases {
+            let cg = glyph.cgImage(size: 16, tintColor: .labelColor)
+            XCTAssertNotNil(cg, "FOSVectorGlyph.\(glyph) must render a valid CGImage")
+        }
+    }
+
+    func testAsyncFolderAndAppIconResolutionDoesNotBlockAndPopulatesCaches() async {
+        let folderCache = FolderIconCache()
+        let size = NSSize(width: 24, height: 24)
+
+        // Placeholder is available synchronously with zero cache population or IconServices I/O.
+        XCTAssertNotNil(folderCache.placeholderFolderCGImage(size: size))
+        XCTAssertNil(folderCache.cachedIconCGImage(forPath: "/tmp", size: size))
+        XCTAssertEqual(folderCache.cachedCount, 0)
+
+        let exp = expectation(description: "async folder icon resolves")
+        var resolvedCG: CGImage?
+        folderCache.resolveIconAsync(forPath: "/tmp", size: size) { cg in
+            resolvedCG = cg
+            exp.fulfill()
+        }
+        await fulfillment(of: [exp], timeout: 3.0)
+
+        XCTAssertNotNil(resolvedCG)
+        XCTAssertNotNil(folderCache.cachedIconCGImage(forPath: "/tmp", size: size))
+        XCTAssertEqual(folderCache.cachedCount, 1)
+
+        // AppIconCache resolves Finder asynchronously without blocking.
+        let appCache = AppIconCache()
+        XCTAssertNotNil(appCache.placeholderSourceIconCGImage(for: .finder, side: 16))
+        XCTAssertNotNil(appCache.placeholderHostIconCGImage(appName: "TextEdit", side: 16))
+
+        let appExp = expectation(description: "async Finder icon resolves")
+        var finderCG: CGImage?
+        appCache.resolveSourceIconAsync(for: .finder, side: 16) { cg in
+            finderCG = cg
+            appExp.fulfill()
+        }
+        await fulfillment(of: [appExp], timeout: 3.0)
+        XCTAssertNotNil(finderCG)
+        XCTAssertNotNil(appCache.cachedSourceIconCGImage(for: .finder, side: 16))
     }
 }

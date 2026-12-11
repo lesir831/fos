@@ -2,314 +2,47 @@ import AppKit
 import Foundation
 import QuartzCore
 
-// MARK: - Quick Jump Results Table View
+// MARK: - Pooled Lean Folder Row View (Manual Layout, CALayer Capsule & Icons, Zero Auto Layout, Zero SF Symbols)
 
-/// `NSTableView` subclass with first-mouse activation, zero default blue highlight chrome,
-/// ancestor-safe embedded control hit-testing, and live pointer hover row tracking.
+/// Alias highlighting the ultra-lean pooled row architecture used by `QuickJumpListView`.
+public typealias LeanFolderRowView = FolderCellView
+
+/// Quiet `44pt` pooled folder row view (pure manual frame layout, zero Auto Layout constraints,
+/// zero `NSTableRowView` wrapper, zero SF Symbols, zero synchronous IconServices XPC):
+/// - Inset continuous-curve `CALayer` capsule (`8pt` horizontal inset, `9pt` radius, no border)
+/// - `24pt` folder icon via `CALayer.contents = CGImage` (instant pre-baked placeholder + async custom icon)
+/// - `13pt` medium title + `11.5pt` secondary middle-truncated path with quiet accent fuzzy highlights
+/// - `CALayer`-backed source-app icon cluster (Finder / Bloom / QSpace), overlapped leftward
+/// - Pure-CoreGraphics vector favorite star (amber when favorited; faint outline on hover only)
+/// - `⌘N` shortcut keycap: ghost at rest, flat fill on selected/hovered row (zero layout shift)
 @MainActor
-final class QuickJumpTableView: NSTableView {
-    var onHoverRowChanged: ((Int) -> Void)?
-    var onRowClicked: ((Int) -> Void)?
-
-    private var hoveredRow: Int = -1
-    private var hoverTrackingArea: NSTrackingArea?
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        setAccessibilityLabel("文件夹搜索结果")
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is unavailable")
-    }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let hoverTrackingArea {
-            removeTrackingArea(hoverTrackingArea)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        hoverTrackingArea = area
-    }
-
-    override func mouseMoved(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        updateHoveredRow(row(at: point))
-        super.mouseMoved(with: event)
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        updateHoveredRow(-1)
-        super.mouseExited(with: event)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        let targetRow = row(at: point)
-
-        // Walk the ancestor chain up to `self` so embedded NSControls (e.g. favorite star FOSHoverPillButton)
-        // receive their own click cleanly without activating the row.
-        if let hitView = hitTest(point), isInsideEmbeddedControl(hitView) {
-            super.mouseDown(with: event)
-            return
-        }
-
-        guard targetRow >= 0, targetRow < numberOfRows else {
-            super.mouseDown(with: event)
-            return
-        }
-
-        selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
-        if let rowView = rowView(atRow: targetRow, makeIfNecessary: false) as? FolderTableRowView {
-            rowView.isPressed = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + FOSTheme.Motion.fastDuration) { [weak rowView] in
-                rowView?.isPressed = false
-            }
-        }
-        onRowClicked?(targetRow)
-    }
-
-    func clearHover() {
-        updateHoveredRow(-1)
-    }
-
-    func isInsideEmbeddedControl(_ view: NSView) -> Bool {
-        var current: NSView? = view
-        while let node = current, node !== self {
-            if node is NSControl {
-                return true
-            }
-            current = node.superview
-        }
-        return false
-    }
-
-    private func updateHoveredRow(_ newRow: Int) {
-        guard newRow != hoveredRow else { return }
-        let oldRow = hoveredRow
-        hoveredRow = newRow
-
-        if oldRow >= 0, oldRow < numberOfRows,
-           let oldRowView = rowView(atRow: oldRow, makeIfNecessary: false) as? FolderTableRowView {
-            oldRowView.isHovered = false
-            (oldRowView.view(atColumn: 0) as? FolderCellView)?.setRowInteractiveState(
-                isSelected: isRowSelected(oldRow),
-                isHovered: false,
-                animated: true
-            )
-        }
-
-        if newRow >= 0, newRow < numberOfRows,
-           let newRowView = rowView(atRow: newRow, makeIfNecessary: false) as? FolderTableRowView {
-            newRowView.isHovered = true
-            (newRowView.view(atColumn: 0) as? FolderCellView)?.setRowInteractiveState(
-                isSelected: isRowSelected(newRow),
-                isHovered: true,
-                animated: true
-            )
-        }
-
-        onHoverRowChanged?(newRow)
-    }
-}
-
-// MARK: - Custom Row View (Soft Inset Continuous Capsule)
-
-/// Non-interactive continuous-curve backdrop view backing `FolderTableRowView`.
-@MainActor
-private final class RowCapsuleBackdropView: NSView {
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        nil
-    }
-}
-
-/// Custom `NSTableRowView` rendering a soft inset rounded capsule (`8pt` horizontal inset,
-/// `9pt` `.continuous` corner radius, never a border) with smooth hover, pressed,
-/// and accent-tinted selection states reactive to effective appearance changes.
-@MainActor
-public final class FolderTableRowView: NSTableRowView {
-    public var isHovered: Bool = false {
-        didSet {
-            if oldValue != isHovered {
-                updateCapsuleAppearance(animated: true)
-            }
-        }
-    }
-
-    public var isPressed: Bool = false {
-        didSet {
-            if oldValue != isPressed {
-                updateCapsuleAppearance(animated: false)
-            }
-        }
-    }
-
-    public override var isSelected: Bool {
-        didSet {
-            if oldValue != isSelected {
-                updateCapsuleAppearance(animated: false)
-            }
-        }
-    }
-
-    public override var isEmphasized: Bool {
-        get { false }
-        set {}
-    }
-
-    private let capsuleView = RowCapsuleBackdropView()
-    private var isOrderingBackdrop = false
-
-    var capsuleCornerRadius: CGFloat { capsuleView.layer?.cornerRadius ?? 0 }
-    var capsuleCornerCurve: CALayerCornerCurve? { capsuleView.layer?.cornerCurve }
-    var capsuleBorderWidth: CGFloat { capsuleView.layer?.borderWidth ?? 0 }
-    var capsuleFrame: NSRect { capsuleView.frame }
-
-    public override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        setupCapsule()
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is unavailable")
-    }
-
-    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
-
-    public override func didAddSubview(_ subview: NSView) {
-        super.didAddSubview(subview)
-        guard !isOrderingBackdrop, subview !== capsuleView else { return }
-        isOrderingBackdrop = true
-        addSubview(capsuleView, positioned: .below, relativeTo: nil)
-        isOrderingBackdrop = false
-    }
-
-    public override func layout() {
-        super.layout()
-        let insetRect = bounds.insetBy(dx: FOSTheme.Metrics.rowHorizontalInset, dy: 1)
-        capsuleView.frame = (insetRect.width > 0 && insetRect.height > 0) ? insetRect : .zero
-    }
-
-    public override func drawSelection(in dirtyRect: NSRect) {
-        // Rendered cleanly via `capsuleView` continuous-curve layer.
-    }
-
-    public override func drawBackground(in dirtyRect: NSRect) {
-        // Rendered cleanly via `capsuleView` continuous-curve layer.
-    }
-
-    public override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateCapsuleAppearance(animated: false)
-    }
-
-    public override func accessibilityPerformPress() -> Bool {
-        (view(atColumn: 0) as? FolderCellView)?.accessibilityPerformPress() ?? false
-    }
-
-    public override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
-        if selector == #selector(NSAccessibilityButton.accessibilityPerformPress) {
-            return true
-        }
-        return super.isAccessibilitySelectorAllowed(selector)
-    }
-
-    private func setupCapsule() {
-        capsuleView.wantsLayer = true
-        capsuleView.layer?.cornerRadius = FOSTheme.Metrics.rowCornerRadius
-        capsuleView.layer?.cornerCurve = .continuous
-        capsuleView.layer?.masksToBounds = true
-        capsuleView.setAccessibilityElement(false)
-
-        isOrderingBackdrop = true
-        addSubview(capsuleView, positioned: .below, relativeTo: nil)
-        isOrderingBackdrop = false
-
-        updateCapsuleAppearance(animated: false)
-    }
-
-    func updateCapsuleAppearance(animated: Bool) {
-        let duration = animated ? FOSTheme.Motion.duration(FOSTheme.Motion.hoverDuration) : 0
-
-        let applyColors = {
-            self.effectiveAppearance.performAsCurrentDrawingAppearance {
-                // v3: soft accent-tinted selection, neutral hover wash, never a border.
-                let fill: NSColor
-                if self.isPressed {
-                    fill = FOSTheme.rowPressedFillColor
-                } else if self.isSelected {
-                    fill = FOSTheme.quietSelectionFillColor
-                } else if self.isHovered {
-                    fill = FOSTheme.quietHoverFillColor
-                } else {
-                    fill = .clear
-                }
-                self.capsuleView.layer?.backgroundColor = fill.cgColor
-                self.capsuleView.layer?.borderColor = NSColor.clear.cgColor
-                self.capsuleView.layer?.borderWidth = 0
-            }
-        }
-
-        if duration > 0 {
-            CATransaction.begin()
-            CATransaction.setAnimationDuration(duration)
-            applyColors()
-            CATransaction.commit()
-        } else {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            applyColors()
-            CATransaction.commit()
-        }
-    }
-}
-
-// MARK: - Folder Row Cell View
-
-/// Quiet `44pt` folder row cell (v3):
-/// - `24pt` real folder icon
-/// - `13pt` medium title + `11.5pt` secondary middle-truncated path; fuzzy matches are accent-coloured
-///   semibold glyphs (no background box, no underline) on both selected and unselected rows
-/// - real source-app icons (Finder / Bloom / QSpace), overlapped when open in several managers
-/// - amber star when favorited; a faint outline star appears only on hover
-/// - `⌘N` shortcut: ghost text at rest, filled flat keycap on the selected / hovered row (zero layout shift)
-@MainActor
-public final class FolderCellView: NSTableCellView {
+public final class FolderCellView: NSView {
     public static let reuseIdentifier = NSUserInterfaceItemIdentifier("FOSFolderCellView")
 
     public var onToggleFavorite: ((URL) -> Void)?
     public var onActivateEntry: ((FolderEntry) -> Void)?
 
-    private let iconView = NSImageView()
+    public private(set) var isSelected: Bool = false
+    public private(set) var isHovered: Bool = false
+    public private(set) var isPressed: Bool = false
+
+    private let capsuleLayer = CALayer()
+    private let iconView = LayerIconView()
     private let titleField = NSTextField(labelWithString: "")
     private let pathField = NSTextField(labelWithString: "")
     private let sourceIcons = FOSSourceIconStackView()
     private let favoriteButton = FOSHoverPillButton(style: .iconOnly, tracksOutsideKeyWindow: true)
     private let shortcutKeycap = FOSKeycapView(text: "⌘1", size: .mini)
-    private var favoriteToIconsConstraint: NSLayoutConstraint?
 
     private var currentScoredEntry: ScoredFolderEntry?
+    private var currentEntryPath: String?
     private var currentRowIndex: Int = -1
     private var isFavoriteEntry: Bool = false
-    private var isRowSelected: Bool = false
-    private var isRowHovered: Bool = false
+    private var lastRenderedStarFavoriteState: Bool?
+    private var iconLoadGeneration: UInt64 = 0
 
     // Internal test accessors
-    var folderIconView: NSImageView { iconView }
+    var folderIconView: NSView { iconView }
     var titleTextField: NSTextField { titleField }
     var pathTextField: NSTextField { pathField }
     var favoriteStarButton: FOSHoverPillButton { favoriteButton }
@@ -319,10 +52,14 @@ public final class FolderCellView: NSTableCellView {
     var favoriteButtonAccessibilityLabel: String? { favoriteButton.accessibilityLabel() }
     var sourceIconsView: FOSSourceIconStackView { sourceIcons }
     var shortcutKeycapView: FOSKeycapView { shortcutKeycap }
+    var capsuleCornerRadius: CGFloat { capsuleLayer.cornerRadius }
+    var capsuleCornerCurve: CALayerCornerCurve { capsuleLayer.cornerCurve }
+    var capsuleBorderWidth: CGFloat { capsuleLayer.borderWidth }
+    var capsuleFrame: NSRect { capsuleLayer.frame }
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        setupLayout()
+        setupView()
     }
 
     @available(*, unavailable)
@@ -337,38 +74,38 @@ public final class FolderCellView: NSTableCellView {
     public override func prepareForReuse() {
         super.prepareForReuse()
         currentScoredEntry = nil
+        currentEntryPath = nil
         currentRowIndex = -1
         isFavoriteEntry = false
-        isRowSelected = false
-        isRowHovered = false
+        isSelected = false
+        isHovered = false
+        isPressed = false
+        iconLoadGeneration &+= 1
+        updateCapsuleAppearance(animated: false)
     }
 
-    private func setupLayout() {
+    private func setupView() {
         identifier = Self.reuseIdentifier
+        wantsLayer = true
+        layer?.masksToBounds = false
 
-        iconView.imageScaling = .scaleProportionallyUpOrDown
+        capsuleLayer.cornerRadius = FOSTheme.Metrics.rowCornerRadius
+        capsuleLayer.cornerCurve = .continuous
+        capsuleLayer.masksToBounds = true
+        capsuleLayer.borderWidth = 0
+        capsuleLayer.borderColor = NSColor.clear.cgColor
+        capsuleLayer.backgroundColor = NSColor.clear.cgColor
+        layer?.addSublayer(capsuleLayer)
+
         iconView.setAccessibilityElement(false)
-        iconView.translatesAutoresizingMaskIntoConstraints = false
 
         titleField.maximumNumberOfLines = 1
         titleField.lineBreakMode = .byTruncatingTail
         titleField.allowsDefaultTighteningForTruncation = true
-        titleField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        titleField.translatesAutoresizingMaskIntoConstraints = false
 
         pathField.maximumNumberOfLines = 1
         pathField.lineBreakMode = .byTruncatingMiddle
         pathField.allowsDefaultTighteningForTruncation = true
-        pathField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        pathField.translatesAutoresizingMaskIntoConstraints = false
-
-        let textStack = NSStackView(views: [titleField, pathField])
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 1
-        textStack.setHuggingPriority(.required, for: .vertical)
-        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        textStack.translatesAutoresizingMaskIntoConstraints = false
 
         favoriteButton.pillCornerRadius = 6
         favoriteButton.target = self
@@ -378,46 +115,90 @@ public final class FolderCellView: NSTableCellView {
         shortcutKeycap.look = .ghost
 
         addSubview(iconView)
-        addSubview(textStack)
+        addSubview(titleField)
+        addSubview(pathField)
         addSubview(favoriteButton)
         addSubview(sourceIcons)
         addSubview(shortcutKeycap)
+    }
 
-        let iconSide = FOSTheme.Metrics.rowFolderIconSize
+    public override func layout() {
+        super.layout()
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 0, h > 0 else { return }
+
         let inset = FOSTheme.Metrics.floatingContentInset
         let textLeading = FOSTheme.Metrics.floatingTextColumnLeading
+        let iconSide = FOSTheme.Metrics.rowFolderIconSize
         let starSide = FOSTheme.Metrics.rowStarSlotSize
         let keycapWidth = FOSTheme.Metrics.rowKeycapWidth
 
-        let favTrailing = favoriteButton.trailingAnchor.constraint(equalTo: sourceIcons.leadingAnchor, constant: -8)
-        favoriteToIconsConstraint = favTrailing
+        // Inset continuous capsule [8, width - 8]
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let insetRect = bounds.insetBy(dx: FOSTheme.Metrics.rowHorizontalInset, dy: 1)
+        capsuleLayer.frame = (insetRect.width > 0 && insetRect.height > 0) ? insetRect : .zero
+        CATransaction.commit()
 
-        NSLayoutConstraint.activate([
-            // Left icon column: minX = 16, centerX = 28 (8pt inner padding inside x=8 selection capsule)
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
-            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: iconSide),
-            iconView.heightAnchor.constraint(equalToConstant: iconSide),
+        // Left folder icon column: minX = 16pt, centerX = 28pt
+        iconView.frame = NSRect(
+            x: inset,
+            y: ((h - iconSide) / 2.0).rounded(),
+            width: iconSide,
+            height: iconSide
+        )
 
-            // Left text column: leading = 48pt across header, rows, and footer
-            textStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: textLeading),
-            textStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            textStack.trailingAnchor.constraint(lessThanOrEqualTo: favoriteButton.leadingAnchor, constant: -10),
+        // Trailing shortcut column: fixed 28pt ending at width - 16pt
+        let keycapHeight = shortcutKeycap.size.height
+        let keycapX = w - inset - keycapWidth
+        shortcutKeycap.frame = NSRect(
+            x: keycapX,
+            y: ((h - keycapHeight) / 2.0).rounded(),
+            width: keycapWidth,
+            height: keycapHeight
+        )
 
-            // Trailing columns (left-to-right): [Favorite Star 20x20] --8pt-- [Source App Icons] --10pt-- [⌘N 28pt]
-            favoriteButton.widthAnchor.constraint(equalToConstant: starSide),
-            favoriteButton.heightAnchor.constraint(equalToConstant: starSide),
-            favoriteButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            favTrailing,
+        // Source app icons stack anchored 10pt left of shortcut column
+        let iconsWidth = sourceIcons.isHidden ? 0 : ceil(sourceIcons.intrinsicContentSize.width)
+        let iconsHeight = FOSTheme.Metrics.sourceAppIconSize
+        let iconsX = keycapX - 10 - iconsWidth
+        sourceIcons.frame = NSRect(
+            x: iconsX,
+            y: ((h - iconsHeight) / 2.0).rounded(),
+            width: iconsWidth,
+            height: iconsHeight
+        )
 
-            sourceIcons.trailingAnchor.constraint(equalTo: shortcutKeycap.leadingAnchor, constant: -10),
-            sourceIcons.centerYAnchor.constraint(equalTo: centerYAnchor),
+        // Favorite star slot: 8pt left of source icons (or directly left of shortcut gap when no source icons)
+        let favGap: CGFloat = sourceIcons.isHidden ? 0 : 8
+        let favX = iconsX - favGap - starSide
+        favoriteButton.frame = NSRect(
+            x: favX,
+            y: ((h - starSide) / 2.0).rounded(),
+            width: starSide,
+            height: starSide
+        )
 
-            // Fixed 28pt shortcut column ending at width - 16pt (symmetric 8pt inner padding inside selection capsule)
-            shortcutKeycap.widthAnchor.constraint(equalToConstant: keycapWidth),
-            shortcutKeycap.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset),
-            shortcutKeycap.centerYAnchor.constraint(equalTo: centerYAnchor)
-        ])
+        // Title + Path stacked vertically with 1pt gap, visual leading strictly at 48pt
+        let titleH = max(16, ceil(titleField.intrinsicContentSize.height))
+        let pathH = max(14, ceil(pathField.intrinsicContentSize.height))
+        let totalTextH = titleH + 1 + pathH
+        let blockMinY = ((h - totalTextH) / 2.0).rounded()
+
+        let textMaxVisualX = max(textLeading + 40, favX - 10)
+
+        let titleLeftInset = titleField.alignmentRectInsets.left
+        let titleRightInset = titleField.alignmentRectInsets.right
+        let titleX = textLeading - titleLeftInset
+        let titleWidth = max(0, textMaxVisualX - textLeading + titleLeftInset + titleRightInset)
+        titleField.frame = NSRect(x: titleX, y: blockMinY + pathH + 1, width: titleWidth, height: titleH)
+
+        let pathLeftInset = pathField.alignmentRectInsets.left
+        let pathRightInset = pathField.alignmentRectInsets.right
+        let pathX = textLeading - pathLeftInset
+        let pathWidth = max(0, textMaxVisualX - textLeading + pathLeftInset + pathRightInset)
+        pathField.frame = NSRect(x: pathX, y: blockMinY, width: pathWidth, height: pathH)
     }
 
     public func configure(
@@ -427,15 +208,40 @@ public final class FolderCellView: NSTableCellView {
         isSelected: Bool,
         isHovered: Bool
     ) {
+        let previousEntry = currentScoredEntry
         currentScoredEntry = scoredEntry
         currentRowIndex = rowIndex
         isFavoriteEntry = isFavorite
-        isRowSelected = isSelected
-        isRowHovered = isHovered
+        self.isSelected = isSelected
+        self.isHovered = isHovered
+        self.isPressed = false
 
         let entry = scoredEntry.entry
-        let iconSide = FOSTheme.Metrics.rowFolderIconSize
-        iconView.image = FolderIconCache.shared.icon(forPath: entry.path, size: NSSize(width: iconSide, height: iconSide))
+        let pathChanged = (currentEntryPath != entry.path)
+        currentEntryPath = entry.path
+
+        // Zero-blocking folder icon: hit RAM cache synchronously or show pre-baked placeholder
+        // immediately (<0.05ms) and resolve custom NSWorkspace icon off the main thread.
+        if pathChanged || iconView.cgImage == nil {
+            iconLoadGeneration &+= 1
+            let generation = iconLoadGeneration
+            let iconSide = FOSTheme.Metrics.rowFolderIconSize
+            let iconSize = NSSize(width: iconSide, height: iconSide)
+            if let cachedCG = FolderIconCache.shared.cachedIconCGImage(forPath: entry.path, size: iconSize) {
+                iconView.cgImage = cachedCG
+            } else {
+                iconView.cgImage = FolderIconCache.shared.placeholderFolderCGImage(size: iconSize)
+                let targetPath = entry.path
+                FolderIconCache.shared.resolveIconAsync(forPath: targetPath, size: iconSize) { [weak self] resolvedCG in
+                    guard let self,
+                          self.iconLoadGeneration == generation,
+                          self.currentEntryPath == targetPath else {
+                        return
+                    }
+                    self.iconView.cgImage = resolvedCG
+                }
+            }
+        }
 
         // Never show `.recent` when an entry has any live file manager or `.favorite` source,
         // and never duplicate `.favorite` in the app-icon stack (the dedicated star slot shows it).
@@ -451,37 +257,96 @@ public final class FolderCellView: NSTableCellView {
         } else {
             displaySources = []
         }
-        sourceIcons.configure(kinds: displaySources)
-        sourceIcons.isHidden = displaySources.isEmpty
-        favoriteToIconsConstraint?.constant = displaySources.isEmpty ? 0 : -8
+
+        let sourcesChanged = (sourceIcons.kinds != displaySources) || (sourceIcons.isHidden != displaySources.isEmpty)
+        if sourcesChanged {
+            sourceIcons.configure(kinds: displaySources)
+            sourceIcons.isHidden = displaySources.isEmpty
+            needsLayout = true
+        }
 
         if rowIndex >= 0 && rowIndex < 9 {
             shortcutKeycap.isHidden = false
-            shortcutKeycap.setText("⌘\(rowIndex + 1)", isEmphasized: isSelected)
+            let shortcutText = "⌘\(rowIndex + 1)"
+            if shortcutKeycap.text != shortcutText || shortcutKeycap.isEmphasized != isSelected {
+                shortcutKeycap.setText(shortcutText, isEmphasized: isSelected)
+            }
         } else {
             shortcutKeycap.isHidden = true
-            shortcutKeycap.setText("", isEmphasized: false)
+            if !shortcutKeycap.text.isEmpty {
+                shortcutKeycap.setText("", isEmphasized: false)
+            }
         }
 
-        renderHighlightedText()
-        updateDynamicStyling(animated: false)
+        let textChanged = (previousEntry != scoredEntry)
+        if textChanged || titleField.stringValue.isEmpty {
+            renderHighlightedText()
+        }
+        updateDynamicStyling(animated: false, forceStarIconRefresh: false)
+        updateCapsuleAppearance(animated: false)
         updateAccessibilitySummary()
     }
 
-    public func setRowInteractiveState(isSelected: Bool, isHovered: Bool, animated: Bool = false) {
-        let selectionChanged = (isRowSelected != isSelected)
-        isRowSelected = isSelected
-        isRowHovered = isHovered
-        if selectionChanged {
-            renderHighlightedText()
+    public func setRowInteractiveState(
+        isSelected: Bool,
+        isHovered: Bool,
+        isPressed: Bool? = nil,
+        animated: Bool = false
+    ) {
+        self.isSelected = isSelected
+        self.isHovered = isHovered
+        if let isPressed {
+            self.isPressed = isPressed
         }
-        updateDynamicStyling(animated: animated)
+        updateDynamicStyling(animated: animated, forceStarIconRefresh: false)
+        updateCapsuleAppearance(animated: animated)
+    }
+
+    public func setPressed(_ pressed: Bool) {
+        guard isPressed != pressed else { return }
+        isPressed = pressed
+        updateCapsuleAppearance(animated: false)
     }
 
     public override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         renderHighlightedText()
-        updateDynamicStyling(animated: false)
+        updateDynamicStyling(animated: false, forceStarIconRefresh: true)
+        updateCapsuleAppearance(animated: false)
+    }
+
+    func updateCapsuleAppearance(animated: Bool) {
+        let duration = animated ? FOSTheme.Motion.duration(FOSTheme.Motion.hoverDuration) : 0
+
+        let applyColors = {
+            self.effectiveAppearance.performAsCurrentDrawingAppearance {
+                let fill: NSColor
+                if self.isPressed {
+                    fill = FOSTheme.rowPressedFillColor
+                } else if self.isSelected {
+                    fill = FOSTheme.quietSelectionFillColor
+                } else if self.isHovered {
+                    fill = FOSTheme.quietHoverFillColor
+                } else {
+                    fill = .clear
+                }
+                self.capsuleLayer.backgroundColor = fill.cgColor
+                self.capsuleLayer.borderColor = NSColor.clear.cgColor
+                self.capsuleLayer.borderWidth = 0
+            }
+        }
+
+        if duration > 0 {
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(duration)
+            applyColors()
+            CATransaction.commit()
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            applyColors()
+            CATransaction.commit()
+        }
     }
 
     private func renderHighlightedText() {
@@ -519,37 +384,39 @@ public final class FolderCellView: NSTableCellView {
         }
     }
 
-    private func updateDynamicStyling(animated: Bool) {
-        // Shortcut: ghost hint at rest, filled flat keycap when the row is selected or hovered.
+    private func updateDynamicStyling(animated: Bool, forceStarIconRefresh: Bool) {
         if !shortcutKeycap.isHidden {
-            let isActiveRow = isRowSelected || isRowHovered
-            shortcutKeycap.look = isActiveRow ? .flat : .ghost
-            if shortcutKeycap.isEmphasized != isRowSelected {
-                shortcutKeycap.setText(shortcutKeycap.text, isEmphasized: isRowSelected)
+            let isActiveRow = isSelected || isHovered
+            let targetLook: FOSKeycapView.Look = isActiveRow ? .flat : .ghost
+            if shortcutKeycap.look != targetLook {
+                shortcutKeycap.look = targetLook
+            }
+            if shortcutKeycap.isEmphasized != isSelected {
+                shortcutKeycap.setText(shortcutKeycap.text, isEmphasized: isSelected)
             }
         }
 
-        let targetAlpha: CGFloat
-        if isFavoriteEntry {
-            favoriteButton.configureIcon(
-                "star.fill",
-                pointSize: 11,
-                weight: .semibold,
-                tintColor: FOSTheme.favoriteStarColor,
-                accessibilityLabel: "取消收藏"
-            )
-            targetAlpha = 1.0
-        } else {
-            favoriteButton.configureIcon(
-                "star",
-                pointSize: 11,
-                weight: .regular,
-                tintColor: .tertiaryLabelColor,
-                accessibilityLabel: "添加收藏"
-            )
-            targetAlpha = isRowHovered ? 1.0 : 0.0
+        let needsStarRefresh = forceStarIconRefresh || (lastRenderedStarFavoriteState != isFavoriteEntry)
+        if needsStarRefresh {
+            lastRenderedStarFavoriteState = isFavoriteEntry
+            if isFavoriteEntry {
+                favoriteButton.configureVectorIcon(
+                    .starFilled,
+                    pointSize: 11,
+                    tintColor: FOSTheme.favoriteStarColor,
+                    accessibilityLabel: "取消收藏"
+                )
+            } else {
+                favoriteButton.configureVectorIcon(
+                    .starOutline,
+                    pointSize: 11,
+                    tintColor: .tertiaryLabelColor,
+                    accessibilityLabel: "添加收藏"
+                )
+            }
         }
 
+        let targetAlpha: CGFloat = isFavoriteEntry ? 1.0 : (isHovered ? 1.0 : 0.0)
         let duration = animated ? FOSTheme.Motion.duration(FOSTheme.Motion.hoverDuration) : 0
         if duration > 0 && abs(favoriteButton.alphaValue - targetAlpha) > 0.01 {
             NSAnimationContext.runAnimationGroup { context in
@@ -557,7 +424,7 @@ public final class FolderCellView: NSTableCellView {
                 context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 favoriteButton.animator().alphaValue = targetAlpha
             }
-        } else {
+        } else if abs(favoriteButton.alphaValue - targetAlpha) > 0.001 {
             favoriteButton.alphaValue = targetAlpha
         }
     }
@@ -597,11 +464,6 @@ public final class FolderCellView: NSTableCellView {
         guard let entry = currentScoredEntry?.entry, let onActivateEntry else {
             return false
         }
-        if currentRowIndex >= 0,
-           let table = enclosingScrollView?.documentView as? NSTableView,
-           currentRowIndex < table.numberOfRows {
-            table.selectRowIndexes(IndexSet(integer: currentRowIndex), byExtendingSelection: false)
-        }
         onActivateEntry(entry)
         return true
     }
@@ -611,5 +473,459 @@ public final class FolderCellView: NSTableCellView {
             return true
         }
         return super.isAccessibilitySelectorAllowed(selector)
+    }
+}
+
+// MARK: - Pooled Virtual-Scrolling List Container (Zero NSTableView / Zero NSScrollView)
+
+/// Ultra-lean pooled virtual-scrolling list view managing a fixed bounded pool of `LeanFolderRowView`
+/// slots (`<= maxVisibleRows`, capped at `12`) laid out via direct arithmetic in `layout()`.
+///
+/// Eliminates `NSTableView`, `NSScrollView`, `NSClipView`, `NSTableRowView`, and Auto Layout solver
+/// overhead while supporting smooth wheel/trackpad scrolling, keyboard scroll-to-visible, pointer
+/// hover, embedded favorite-star hit-testing, and a lightweight `3pt` `CALayer` scrollbar indicator.
+@MainActor
+public final class QuickJumpListView: NSView {
+    public static let maxPoolCapacity: Int = 12
+
+    public var onHoverRowChanged: ((Int) -> Void)?
+    public var onRowClicked: ((Int) -> Void)?
+    public var onToggleFavorite: ((URL) -> Void)?
+
+    public private(set) var entries: [ScoredFolderEntry] = []
+    public private(set) var favoritePaths: Set<String> = []
+    public private(set) var selectedRow: Int = -1
+    public private(set) var hoveredRow: Int = -1
+    public private(set) var scrollOffset: Int = 0
+    public private(set) var maxVisibleRows: Int = 8
+
+    /// Number of pooled `FolderCellView` instances currently allocated (strictly `<= maxPoolCapacity`).
+    public var pooledRowViewCount: Int { rowPool.count }
+
+    /// Number of row slots currently visible for the active entry count and `maxVisibleRows`.
+    public var visibleSlotCount: Int {
+        min(entries.count, max(1, min(maxVisibleRows, Self.maxPoolCapacity)))
+    }
+
+    /// Maximum valid `scrollOffset` for the current `entries` and `visibleSlotCount`.
+    public var maxScrollOffset: Int {
+        max(0, entries.count - visibleSlotCount)
+    }
+
+    private var rowPool: [FolderCellView] = []
+    private let scrollbarLayer = CALayer()
+    private var hoverTrackingArea: NSTrackingArea?
+    private var accumulatedWheelDelta: CGFloat = 0
+
+    private static var rowStride: CGFloat {
+        FOSTheme.rowHeight + FOSTheme.rowVerticalSpacing
+    }
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupView()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is unavailable")
+    }
+
+    public override var isFlipped: Bool { true }
+
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    private func setupView() {
+        wantsLayer = true
+        layer?.masksToBounds = true
+        setAccessibilityLabel("文件夹搜索结果")
+
+        scrollbarLayer.cornerRadius = 1.5
+        scrollbarLayer.zPosition = 50
+        scrollbarLayer.isHidden = true
+        layer?.addSublayer(scrollbarLayer)
+        applyScrollbarAppearance()
+    }
+
+    // MARK: Public Data & Selection API
+
+    public func prewarmPool(count: Int) {
+        let clamped = max(1, min(count, Self.maxPoolCapacity))
+        maxVisibleRows = clamped
+        ensurePoolCapacity(clamped)
+    }
+
+    public func update(
+        entries newEntries: [ScoredFolderEntry],
+        favoritePaths newFavoritePaths: Set<String>,
+        selectedRow newSelectedRow: Int,
+        maxVisibleRows newMaxVisibleRows: Int
+    ) {
+        entries = newEntries
+        favoritePaths = newFavoritePaths
+        maxVisibleRows = max(1, min(newMaxVisibleRows, Self.maxPoolCapacity))
+        hoveredRow = -1
+        accumulatedWheelDelta = 0
+
+        if newEntries.isEmpty {
+            selectedRow = -1
+            scrollOffset = 0
+        } else {
+            selectedRow = (newSelectedRow >= 0 && newSelectedRow < newEntries.count) ? newSelectedRow : -1
+            scrollOffset = min(max(0, scrollOffset), maxScrollOffset)
+            if selectedRow >= 0 {
+                adjustScrollOffsetToReveal(selectedRow)
+            }
+        }
+
+        ensurePoolCapacity(visibleSlotCount)
+        bindVisibleSlots()
+        layoutSlotsAndScrollbar()
+    }
+
+    public func setMaxVisibleRows(_ newMax: Int) {
+        let clamped = max(1, min(newMax, Self.maxPoolCapacity))
+        guard clamped != maxVisibleRows else { return }
+        maxVisibleRows = clamped
+        scrollOffset = min(max(0, scrollOffset), maxScrollOffset)
+        if selectedRow >= 0 {
+            adjustScrollOffsetToReveal(selectedRow)
+        }
+        ensurePoolCapacity(visibleSlotCount)
+        bindVisibleSlots()
+        layoutSlotsAndScrollbar()
+    }
+
+    public func setSelectedRow(_ index: Int, scrollToVisible: Bool) {
+        guard !entries.isEmpty, index >= 0, index < entries.count else {
+            selectedRow = -1
+            refreshVisibleRowStates(animated: false)
+            return
+        }
+
+        let previousOffset = scrollOffset
+        selectedRow = index
+        if scrollToVisible {
+            adjustScrollOffsetToReveal(index)
+        }
+
+        if scrollOffset != previousOffset {
+            bindVisibleSlots()
+            layoutSlotsAndScrollbar()
+        } else {
+            refreshVisibleRowStates(animated: false)
+        }
+    }
+
+    public func setHoveredRow(_ index: Int, animated: Bool = true) {
+        let clamped = (index >= 0 && index < entries.count) ? index : -1
+        guard clamped != hoveredRow else { return }
+        let oldHover = hoveredRow
+        hoveredRow = clamped
+
+        if let oldView = visibleRowView(forEntryIndex: oldHover) {
+            oldView.setRowInteractiveState(
+                isSelected: oldHover == selectedRow,
+                isHovered: false,
+                animated: animated
+            )
+        }
+        if let newView = visibleRowView(forEntryIndex: clamped) {
+            newView.setRowInteractiveState(
+                isSelected: clamped == selectedRow,
+                isHovered: true,
+                animated: animated
+            )
+        }
+        onHoverRowChanged?(clamped)
+    }
+
+    public func clearHover() {
+        setHoveredRow(-1, animated: false)
+    }
+
+    public func setScrollOffset(_ newOffset: Int) {
+        let clamped = min(max(0, newOffset), maxScrollOffset)
+        guard clamped != scrollOffset else { return }
+        scrollOffset = clamped
+        bindVisibleSlots()
+        layoutSlotsAndScrollbar()
+    }
+
+    /// Returns the pooled `FolderCellView` currently bound to `entryIndex`, or `nil` if scrolled out of view.
+    public func visibleRowView(forEntryIndex entryIndex: Int) -> FolderCellView? {
+        guard entryIndex >= 0, entryIndex < entries.count else { return nil }
+        let slot = entryIndex - scrollOffset
+        guard slot >= 0, slot < visibleSlotCount, slot < rowPool.count else { return nil }
+        let view = rowPool[slot]
+        return view.isHidden ? nil : view
+    }
+
+    /// Returns the frame (in `self`'s flipped coordinates) of a currently visible entry, or `nil` if offscreen.
+    public func rectForVisibleEntry(at entryIndex: Int) -> NSRect? {
+        visibleRowView(forEntryIndex: entryIndex)?.frame
+    }
+
+    public func refreshAppearance() {
+        applyScrollbarAppearance()
+        for slot in rowPool where !slot.isHidden {
+            slot.viewDidChangeEffectiveAppearance()
+        }
+    }
+
+    public func refreshVisibleRowStates(animated: Bool = false) {
+        let count = visibleSlotCount
+        for slot in 0..<count where slot < rowPool.count {
+            let entryIndex = scrollOffset + slot
+            guard entryIndex < entries.count else { continue }
+            rowPool[slot].setRowInteractiveState(
+                isSelected: entryIndex == selectedRow,
+                isHovered: entryIndex == hoveredRow,
+                animated: animated
+            )
+        }
+    }
+
+    // MARK: Layout & Tracking
+
+    public override func layout() {
+        super.layout()
+        layoutSlotsAndScrollbar()
+    }
+
+    public override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        setHoveredRow(entryIndex(at: point), animated: true)
+        super.mouseMoved(with: event)
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        setHoveredRow(-1, animated: true)
+        super.mouseExited(with: event)
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if let hitView = hitTest(point), isInsideEmbeddedControl(hitView) {
+            super.mouseDown(with: event)
+            return
+        }
+
+        let targetIndex = entryIndex(at: point)
+        guard targetIndex >= 0, targetIndex < entries.count else {
+            super.mouseDown(with: event)
+            return
+        }
+
+        setSelectedRow(targetIndex, scrollToVisible: false)
+        if let rowView = visibleRowView(forEntryIndex: targetIndex) {
+            rowView.setPressed(true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + FOSTheme.Motion.fastDuration) { [weak rowView] in
+                rowView?.setPressed(false)
+            }
+        }
+        onRowClicked?(targetIndex)
+    }
+
+    public override func scrollWheel(with event: NSEvent) {
+        guard entries.count > visibleSlotCount else {
+            super.scrollWheel(with: event)
+            return
+        }
+
+        let rawDelta = event.hasPreciseScrollingDeltas
+            ? event.scrollingDeltaY
+            : (event.scrollingDeltaY * 18.0)
+        guard rawDelta != 0 else { return }
+
+        // Reset accumulator on direction reversal for responsive trackpad feel.
+        if (accumulatedWheelDelta > 0 && rawDelta < 0) || (accumulatedWheelDelta < 0 && rawDelta > 0) {
+            accumulatedWheelDelta = 0
+        }
+        accumulatedWheelDelta += rawDelta
+
+        let stepThreshold = Self.rowStride * 0.55
+        var deltaRows = 0
+        while accumulatedWheelDelta <= -stepThreshold {
+            deltaRows += 1
+            accumulatedWheelDelta += stepThreshold
+        }
+        while accumulatedWheelDelta >= stepThreshold {
+            deltaRows -= 1
+            accumulatedWheelDelta -= stepThreshold
+        }
+
+        if deltaRows != 0 {
+            setScrollOffset(scrollOffset + deltaRows)
+            if let window {
+                let pt = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+                if bounds.contains(pt) {
+                    setHoveredRow(entryIndex(at: pt), animated: false)
+                }
+            }
+        }
+    }
+
+    func isInsideEmbeddedControl(_ view: NSView) -> Bool {
+        var current: NSView? = view
+        while let node = current, node !== self {
+            if node is NSControl {
+                return true
+            }
+            current = node.superview
+        }
+        return false
+    }
+
+    func entryIndex(at point: NSPoint) -> Int {
+        guard !entries.isEmpty, bounds.contains(point) else { return -1 }
+        let yInList = point.y - FOSTheme.listVerticalPadding
+        guard yInList >= 0 else { return -1 }
+        let stride = Self.rowStride
+        let slot = Int(floor(yInList / stride))
+        let offsetInSlot = yInList - CGFloat(slot) * stride
+        guard slot >= 0, slot < visibleSlotCount, offsetInSlot <= FOSTheme.rowHeight else {
+            return -1
+        }
+        let index = scrollOffset + slot
+        return (index >= 0 && index < entries.count) ? index : -1
+    }
+
+    // MARK: Internal Pool Management
+
+    private func ensurePoolCapacity(_ needed: Int) {
+        let target = min(needed, Self.maxPoolCapacity)
+        while rowPool.count < target {
+            let rowView = FolderCellView(frame: .zero)
+            rowView.isHidden = true
+            rowView.onToggleFavorite = { [weak self] url in
+                self?.onToggleFavorite?(url)
+            }
+            rowView.onActivateEntry = { [weak self] entry in
+                guard let self, let idx = self.entries.firstIndex(where: { $0.entry.id == entry.id }) else {
+                    return
+                }
+                self.setSelectedRow(idx, scrollToVisible: false)
+                self.onRowClicked?(idx)
+            }
+            addSubview(rowView)
+            rowPool.append(rowView)
+        }
+    }
+
+    private func bindVisibleSlots() {
+        let count = visibleSlotCount
+        for slot in 0..<rowPool.count {
+            let rowView = rowPool[slot]
+            let entryIndex = scrollOffset + slot
+            if slot < count, entryIndex < entries.count {
+                let scored = entries[entryIndex]
+                let isFav = favoritePaths.contains(scored.entry.path) || scored.entry.source == .favorite
+                rowView.isHidden = false
+                rowView.configure(
+                    with: scored,
+                    rowIndex: entryIndex,
+                    isFavorite: isFav,
+                    isSelected: entryIndex == selectedRow,
+                    isHovered: entryIndex == hoveredRow
+                )
+            } else {
+                if !rowView.isHidden {
+                    rowView.prepareForReuse()
+                    rowView.isHidden = true
+                }
+            }
+        }
+    }
+
+    private func layoutSlotsAndScrollbar() {
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 0 else { return }
+
+        let count = visibleSlotCount
+        let stride = Self.rowStride
+        let topPad = FOSTheme.listVerticalPadding
+        for slot in 0..<count where slot < rowPool.count {
+            let y = topPad + CGFloat(slot) * stride
+            let frame = NSRect(x: 0, y: y, width: w, height: FOSTheme.rowHeight)
+            let rowView = rowPool[slot]
+            let frameChanged = (rowView.frame != frame)
+            if frameChanged {
+                rowView.frame = frame
+            }
+            if frameChanged || rowView.needsLayout {
+                rowView.layout()
+                rowView.needsLayout = false
+            }
+        }
+
+        // Lightweight 3pt virtual scrollbar CALayer when entries exceed visible window.
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let total = entries.count
+        if total > count && count > 0 && h > 16 {
+            scrollbarLayer.isHidden = false
+            let trackInset: CGFloat = 6
+            let trackHeight = max(16, h - trackInset * 2)
+            let fraction = CGFloat(count) / CGFloat(total)
+            let thumbHeight = max(20, (trackHeight * fraction).rounded())
+            let maxOffset = max(1, total - count)
+            let progress = CGFloat(scrollOffset) / CGFloat(maxOffset)
+            let thumbY = trackInset + progress * (trackHeight - thumbHeight)
+            scrollbarLayer.frame = CGRect(
+                x: w - 5,
+                y: thumbY.rounded(),
+                width: 3,
+                height: thumbHeight
+            )
+        } else {
+            scrollbarLayer.isHidden = true
+        }
+        CATransaction.commit()
+    }
+
+    private func adjustScrollOffsetToReveal(_ index: Int) {
+        let count = max(1, visibleSlotCount)
+        if index < scrollOffset {
+            scrollOffset = index
+        } else if index >= scrollOffset + count {
+            scrollOffset = index - count + 1
+        }
+        scrollOffset = min(max(0, scrollOffset), maxScrollOffset)
+    }
+
+    private func applyScrollbarAppearance() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = FOSTheme.isDarkAppearance(effectiveAppearance)
+            scrollbarLayer.backgroundColor = isDark
+                ? NSColor.white.withAlphaComponent(0.24).cgColor
+                : NSColor.black.withAlphaComponent(0.20).cgColor
+        }
+        CATransaction.commit()
     }
 }

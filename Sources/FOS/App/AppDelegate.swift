@@ -52,6 +52,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var currentDialog: OpenSaveDialogInfo?
     private var cachedEntries: [FolderEntry] = []
     private var lastProviderStatusSummaries: [ProviderStatusSummary] = []
+    private var lastStatusDisplaySignature: StatusDisplaySignature?
+    private var lastLiveRefreshCompletedUptime: TimeInterval?
     private var currentQuery: String = ""
     private var isDismissedForCurrentDialog: Bool = false
     private var isNavigating: Bool = false
@@ -68,6 +70,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var refreshTask: Task<Void, Never>?
     private var liveRefreshTask: Task<Void, Never>?
     private var navigationTask: Task<Void, Never>?
+    private var prewarmTask: Task<Void, Never>?
+
+    private struct StatusDisplaySignature: Equatable {
+        let isEnabled: Bool
+        let isAccessibilityTrusted: Bool
+        let activeDialogID: String?
+        let summaries: [ProviderStatusSummary]
+    }
     private var settingsObserver: NSObjectProtocol?
     private var automationPermissionObserver: NSObjectProtocol?
     private var workspaceLaunchObserver: NSObjectProtocol?
@@ -98,11 +108,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         FOSLogger.app.info("FOS (Fast Open Save) launching on arm64 (bundle: \(Bundle.main.bundleIdentifier ?? "unbundled"))")
 
         NSApp.setActivationPolicy(.accessory)
-        // Skip constructing `NSApp.mainMenu` in headless out-of-process-UI daemon mode:
-        // `NSMenuItem.separator()` eagerly maps CoreGlyphs (118 MB) + CoreSVG at launch,
-        // while every UI helper (`--helper-preferences`, `--helper-floating-bar`, test dialogs)
-        // installs `AppDelegate.buildMainMenu()` in its own ephemeral process.
-        if !(dependencies.quickJumpBar is OutOfProcessQuickJumpBarController) {
+        // Skip constructing `NSApp.mainMenu` in production out-of-process-chrome daemon mode:
+        // `NSMenuItem.separator()` eagerly maps CoreGlyphs (118 MB virtual / ~6.8 MB clean RSS) +
+        // CoreSVG at launch. `FloatingBarPanel.handleStandardTextEditShortcut` handles ⌘A/C/V/X/Z/⇧⌘Z
+        // natively in-process, while out-of-process Preferences / test dialogs build their own menu.
+        let usesOutOfProcessChrome =
+            (dependencies.statusBar is OutOfProcessStatusBarController) ||
+            (dependencies.preferences is OutOfProcessPreferencesController) ||
+            (dependencies.quickJumpBar is OutOfProcessQuickJumpBarController)
+        if !usesOutOfProcessChrome {
             NSApp.mainMenu = Self.buildMainMenu(preferencesTarget: self, preferencesAction: #selector(handleOpenPreferencesMenuItem))
         }
 
@@ -128,6 +142,26 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         updateStatusDisplays()
         refreshFolders(showLoadingIndicator: false, forceRefresh: true)
+        scheduleFloatingBarPrewarmIfNeeded()
+    }
+
+    private func scheduleFloatingBarPrewarmIfNeeded() {
+        prewarmTask?.cancel()
+        prewarmTask = nil
+        guard let barController = dependencies.quickJumpBar as? QuickJumpBarController else { return }
+
+        prewarmTask = Task { @MainActor [weak self, weak barController] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled,
+                  let self,
+                  self.isAppLifecycleActive,
+                  let barController,
+                  !barController.isPanelLoaded,
+                  !barController.isVisible else {
+                return
+            }
+            barController.prewarmOffscreen()
+        }
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
@@ -135,6 +169,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         isAppLifecycleActive = false
         fileManagerAXWatcher.stop()
         stopLiveFolderRefreshLoop()
+        prewarmTask?.cancel()
+        prewarmTask = nil
         refreshTask?.cancel()
         refreshTask = nil
         isRefreshInFlight = false
@@ -446,6 +482,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self, self.refreshGeneration == generation else { return }
                 self.isRefreshInFlight = false
                 self.refreshTask = nil
+                if forceRefresh {
+                    self.lastLiveRefreshCompletedUptime = ProcessInfo.processInfo.systemUptime
+                }
 
                 self.applyRefreshedEntries(
                     entries,
@@ -579,6 +618,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateStatusDisplays() {
         let trusted = dependencies.dialogTracker.isAccessibilityTrusted
         let summaries = makeProviderStatusSummaries()
+        let signature = StatusDisplaySignature(
+            isEnabled: dependencies.settings.isEnabled,
+            isAccessibilityTrusted: trusted,
+            activeDialogID: currentDialog?.dialogIdentifier,
+            summaries: summaries
+        )
+        guard signature != lastStatusDisplaySignature else { return }
+        lastStatusDisplaySignature = signature
         lastProviderStatusSummaries = summaries
 
         dependencies.statusBar.update(
@@ -663,6 +710,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 FOSLogger.app.info("Automation permission resolved for \(bundleID) (status=\(status)); forcing folder refresh")
                 (self.dependencies.folderAggregator as? ProviderAggregator)?.invalidateCache()
+                self.lastLiveRefreshCompletedUptime = nil
                 self.refreshFolders(showLoadingIndicator: false, forceRefresh: true)
             }
         }
@@ -680,6 +728,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 FOSLogger.providers.info("File manager lifecycle changed: \(bundleID)")
                 self.syncProactiveFileManagerWatcher()
                 (self.dependencies.folderAggregator as? ProviderAggregator)?.invalidateCache()
+                self.lastLiveRefreshCompletedUptime = nil
                 self.updateStatusDisplays()
                 self.startFolderRefresh(
                     showLoadingIndicator: false,
@@ -754,7 +803,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                       !self.screenLockChecker() else {
                     return
                 }
+                self.syncProactiveFileManagerWatcher()
                 (self.dependencies.folderAggregator as? ProviderAggregator)?.invalidateCache()
+                self.lastLiveRefreshCompletedUptime = nil
                 self.startFolderRefresh(
                     showLoadingIndicator: false,
                     forceRefresh: true,
@@ -802,6 +853,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         guard isDialogHost || isWatchedFileManager else { return }
 
         (dependencies.folderAggregator as? ProviderAggregator)?.invalidateCache()
+        lastLiveRefreshCompletedUptime = nil
         startFolderRefresh(
             showLoadingIndicator: false,
             forceRefresh: true,
@@ -819,6 +871,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let bundleIdentifier, watchedBundleIDs.contains(bundleIdentifier) else { return }
 
         (dependencies.folderAggregator as? ProviderAggregator)?.invalidateCache()
+        lastLiveRefreshCompletedUptime = nil
         startFolderRefresh(
             showLoadingIndicator: false,
             forceRefresh: true,
@@ -928,22 +981,19 @@ extension AppDelegate: DialogTrackingDelegate {
         guard !isDismissedForCurrentDialog else { return }
 
         let appearStart = CFAbsoluteTimeGetCurrent()
-        // 0ms Instant Pre-Warmed Display: if `cachedEntries` is empty, hydrate synchronously from
-        // `ProviderAggregator.cachedEntriesSnapshot` (< 0.1ms, zero IPC) so the bar opens immediately
-        // with pre-warmed folders and NO loading spinner flash!
-        if cachedEntries.isEmpty,
-           let providerAggregator = dependencies.folderAggregator as? ProviderAggregator {
+        // 0ms Instant Pre-Warmed Display: ALWAYS hydrate synchronously from
+        // `ProviderAggregator.cachedEntriesSnapshot` (single source of truth merging live provider
+        // entries + current favorites/recents in <0.15ms, zero IPC) so stale `cachedEntries` never
+        // surface outdated favorites or closed file-manager tabs.
+        if let providerAggregator = dependencies.folderAggregator as? ProviderAggregator {
             let enabledKinds = dependencies.settings.effectiveEnabledSources
             let favorites = dependencies.settings.showFavorites ? dependencies.settings.favoriteURLs : []
             let recents = enabledKinds.contains(.recent) ? dependencies.settings.recentURLs : []
-            let snapshot = providerAggregator.cachedEntriesSnapshot(
+            cachedEntries = providerAggregator.cachedEntriesSnapshot(
                 enabledKinds: enabledKinds,
                 favorites: favorites,
                 recents: recents
             )
-            if !snapshot.isEmpty {
-                cachedEntries = snapshot
-            }
         }
 
         let hasPrewarmedEntries = !cachedEntries.isEmpty
@@ -956,15 +1006,24 @@ extension AppDelegate: DialogTrackingDelegate {
             "Floating bar populated synchronously with \(initialScored.count) pre-warmed folder(s) in \(String(format: "%.2f", appearElapsedMs))ms"
         )
 
-        // Non-blocking background verification refresh: updates UI ONLY if any folder changed.
+        // Non-blocking background verification refresh AFTER show():
+        // If AppDelegate already completed a fresh live refresh within the last 0.8s (e.g. from
+        // `workspaceDeactivate` when switching out of Finder/QSpace), respect ProviderAggregator's
+        // TTL cache (`forceRefresh: false`); otherwise force a coalesced live delta refresh.
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let recentlyRefreshed = lastLiveRefreshCompletedUptime.map { (nowUptime - $0) < 0.8 } ?? false
         startFolderRefresh(
             showLoadingIndicator: !hasPrewarmedEntries,
-            forceRefresh: true,
+            forceRefresh: !recentlyRefreshed,
             onlyUpdateUIOnChange: hasPrewarmedEntries,
             coalesceIfInFlight: true
         )
         startLiveFolderRefreshLoopIfNeeded()
-        updateStatusDisplays()
+
+        // Defer status-bar & Preferences metadata sync off the dialog-appear critical path.
+        DispatchQueue.main.async { [weak self] in
+            self?.updateStatusDisplays()
+        }
     }
 
     public func dialogTracker(_ tracker: any DialogTracking, dialogDidMoveOrResize info: OpenSaveDialogInfo) {

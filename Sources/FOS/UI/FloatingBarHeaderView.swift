@@ -1,13 +1,89 @@
 import AppKit
 import Foundation
+import QuartzCore
+
+// MARK: - Lightweight CoreAnimation Arc Spinner (Zero NSProgressIndicator / CoreUI)
+
+/// Ultra-lightweight `14×14pt` rotating arc spinner backed by a single `CAShapeLayer`
+/// (zero `NSProgressIndicator` CoreUI assets or AppKit timer churn).
+@MainActor
+private final class LeanSpinnerView: NSView {
+    private let arcLayer = CAShapeLayer()
+    private var isAnimating = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        arcLayer.fillColor = NSColor.clear.cgColor
+        arcLayer.lineWidth = 1.6
+        arcLayer.lineCap = .round
+        arcLayer.strokeStart = 0.0
+        arcLayer.strokeEnd = 0.72
+        layer?.addSublayer(arcLayer)
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is unavailable")
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        arcLayer.frame = bounds
+        let insetRect = bounds.insetBy(dx: 1.5, dy: 1.5)
+        if insetRect.width > 0 && insetRect.height > 0 {
+            arcLayer.path = CGPath(ellipseIn: insetRect, transform: nil)
+        }
+        CATransaction.commit()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    func applyAppearance() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            arcLayer.strokeColor = NSColor.secondaryLabelColor.cgColor
+        }
+        CATransaction.commit()
+    }
+
+    func startAnimating() {
+        guard !isAnimating else { return }
+        isAnimating = true
+        let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+        spin.fromValue = 0.0
+        spin.toValue = -CGFloat.pi * 2.0
+        spin.duration = 0.85
+        spin.repeatCount = .infinity
+        spin.isRemovedOnCompletion = false
+        arcLayer.add(spin, forKey: "fosSpinnerRotation")
+    }
+
+    func stopAnimating() {
+        guard isAnimating else { return }
+        isAnimating = false
+        arcLayer.removeAnimation(forKey: "fosSpinnerRotation")
+    }
+}
 
 // MARK: - Borderless Transparent Search Field
 
 /// Borderless search field accepting first-mouse clicks cleanly in a non-activating floating panel,
-/// paired with `FloatingBarPanel`'s `TransparentFieldEditor` for defense-in-depth zero-box rendering.
+/// paired with `FloatingBarPanel`'s lazy `TransparentFieldEditor` for defense-in-depth zero-box rendering.
 @MainActor
 final class QuickJumpSearchField: NSTextField {
     var onFocusStateChanged: ((Bool) -> Void)?
+    /// Prevents AppKit from auto-focusing the search field (and eagerly allocating
+    /// `TransparentFieldEditor` / TextKit 2) during passive non-activating `orderFrontRegardless()`.
+    /// Enabled automatically on user click (`mouseDown`) or explicit `focusSearchField()`.
+    var allowsAutomaticFirstResponder: Bool = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -19,8 +95,17 @@ final class QuickJumpSearchField: NSTextField {
         fatalError("init(coder:) is unavailable")
     }
 
+    override var acceptsFirstResponder: Bool {
+        allowsAutomaticFirstResponder && super.acceptsFirstResponder
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        allowsAutomaticFirstResponder = true
+        super.mouseDown(with: event)
     }
 
     override func becomeFirstResponder() -> Bool {
@@ -72,11 +157,8 @@ final class QuickJumpSearchField: NSTextField {
 
 // MARK: - Floating Bar Header View
 
-/// Top `52pt` search header for the floating quick-jump bar (v3).
-///
-/// Large, light `18pt` search text behind a quiet tertiary magnifier (swapped for a small spinner while
-/// refreshing), a query-conditional clear glyph, and faint refresh / settings icon buttons that only
-/// show a pill on hover. No count chip — the list itself is the count.
+/// Top `52pt` search header for the ultra-lean floating quick-jump bar (manual frame layout,
+/// zero Auto Layout constraints, zero `NSStackView`, zero SF Symbols / CoreSVG).
 @MainActor
 public final class FloatingBarHeaderView: NSView {
     // MARK: Callbacks
@@ -115,12 +197,11 @@ public final class FloatingBarHeaderView: NSView {
     // MARK: Subviews
 
     private let searchIconView = NSImageView()
-    private let loadingIndicator = NSProgressIndicator()
+    private let loadingSpinner = LeanSpinnerView()
     private let quickSearchField = QuickJumpSearchField()
     private let clearQueryButton = FOSHoverPillButton(style: .iconOnly, tracksOutsideKeyWindow: true)
     private let refreshButton = FOSHoverPillButton(style: .iconOnly, tracksOutsideKeyWindow: true)
     private let preferencesButton = FOSHoverPillButton(style: .iconOnly, tracksOutsideKeyWindow: true)
-    private let trailingStack = NSStackView()
 
     private var isSearchFocused: Bool = false
 
@@ -147,7 +228,11 @@ public final class FloatingBarHeaderView: NSView {
         if quickSearchField.stringValue != query {
             quickSearchField.stringValue = query
         }
-        clearQueryButton.isHidden = query.isEmpty
+        let shouldHideClear = query.isEmpty
+        if clearQueryButton.isHidden != shouldHideClear {
+            clearQueryButton.isHidden = shouldHideClear
+            needsLayout = true
+        }
         updateSearchIconTint()
     }
 
@@ -155,23 +240,30 @@ public final class FloatingBarHeaderView: NSView {
         isLoading = loading
         if loading {
             searchIconView.isHidden = true
-            loadingIndicator.isHidden = false
-            loadingIndicator.startAnimation(nil)
+            loadingSpinner.isHidden = false
+            loadingSpinner.startAnimating()
         } else {
-            loadingIndicator.stopAnimation(nil)
-            loadingIndicator.isHidden = true
+            loadingSpinner.stopAnimating()
+            loadingSpinner.isHidden = true
             searchIconView.isHidden = false
         }
         refreshButton.isEnabled = !loading
     }
 
     public func focusSearchField() {
+        quickSearchField.allowsAutomaticFirstResponder = true
         window?.makeFirstResponder(quickSearchField)
         quickSearchField.enforceTransparentEditor()
         if let editor = quickSearchField.currentEditor() {
             editor.selectedRange = NSRange(location: quickSearchField.stringValue.utf16.count, length: 0)
         }
         isSearchFocused = (window?.firstResponder === quickSearchField.currentEditor()) || (window?.firstResponder === quickSearchField)
+        updateSearchIconTint()
+    }
+
+    public func disarmAutomaticSearchFocus() {
+        quickSearchField.allowsAutomaticFirstResponder = false
+        isSearchFocused = false
         updateSearchIconTint()
     }
 
@@ -184,21 +276,81 @@ public final class FloatingBarHeaderView: NSView {
         applyAppearance()
     }
 
+    // MARK: Manual Frame Layout
+
+    public override func layout() {
+        super.layout()
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 0, h > 0 else { return }
+
+        let inset = FOSTheme.Metrics.floatingContentInset
+        let iconCenterX = FOSTheme.Metrics.floatingIconColumnCenterX
+        let textLeading = FOSTheme.Metrics.floatingTextColumnLeading
+
+        // Magnifier (16×16pt, centerX = 28pt)
+        let iconSide: CGFloat = 16
+        searchIconView.frame = NSRect(
+            x: (iconCenterX - iconSide / 2.0).rounded(),
+            y: ((h - iconSide) / 2.0).rounded(),
+            width: iconSide,
+            height: iconSide
+        )
+
+        let spinnerSide: CGFloat = 14
+        loadingSpinner.frame = NSRect(
+            x: (iconCenterX - spinnerSide / 2.0).rounded(),
+            y: ((h - spinnerSide) / 2.0).rounded(),
+            width: spinnerSide,
+            height: spinnerSide
+        )
+
+        // Trailing action buttons: 28pt button has 6pt internal hover margin around its 16pt gear glyph
+        // -> visual gear glyph maxX = width - 16pt.
+        let actionSide: CGFloat = 28
+        let actionY = ((h - actionSide) / 2.0).rounded()
+        let prefsX = w - (inset - 6) - actionSide
+        preferencesButton.frame = NSRect(x: prefsX, y: actionY, width: actionSide, height: actionSide)
+
+        let refreshX = prefsX - 2 - actionSide
+        refreshButton.frame = NSRect(x: refreshX, y: actionY, width: actionSide, height: actionSide)
+
+        let trailingLeftEdge: CGFloat
+        if !clearQueryButton.isHidden {
+            let clearSide: CGFloat = 22
+            let clearX = refreshX - 6 - clearSide
+            clearQueryButton.frame = NSRect(
+                x: clearX,
+                y: ((h - clearSide) / 2.0).rounded(),
+                width: clearSide,
+                height: clearSide
+            )
+            trailingLeftEdge = clearX
+        } else {
+            trailingLeftEdge = refreshX
+        }
+
+        // Search text visual leading (X = 48pt) accounts for NSTextField's 2pt alignmentRectInsets.left.
+        let leftInset = quickSearchField.alignmentRectInsets.left
+        let fieldHeight = min(h - 8, max(24, ceil(quickSearchField.intrinsicContentSize.height)))
+        let fieldX = textLeading - leftInset
+        let fieldRight = max(fieldX + 40, trailingLeftEdge - 8)
+        quickSearchField.frame = NSRect(
+            x: fieldX,
+            y: ((h - fieldHeight) / 2.0).rounded(),
+            width: fieldRight - fieldX,
+            height: fieldHeight
+        )
+    }
+
     // MARK: Setup
 
     private func setupView() {
-        translatesAutoresizingMaskIntoConstraints = false
-
         searchIconView.imageScaling = .scaleProportionallyDown
         searchIconView.setAccessibilityElement(false)
-        searchIconView.translatesAutoresizingMaskIntoConstraints = false
 
-        loadingIndicator.style = .spinning
-        loadingIndicator.controlSize = .small
-        loadingIndicator.isDisplayedWhenStopped = false
-        loadingIndicator.isHidden = true
-        loadingIndicator.setAccessibilityLabel("正在刷新文件夹列表")
-        loadingIndicator.translatesAutoresizingMaskIntoConstraints = false
+        loadingSpinner.isHidden = true
+        loadingSpinner.setAccessibilityLabel("正在刷新文件夹列表")
 
         quickSearchField.font = FOSTheme.searchFieldFont
         quickSearchField.textColor = .labelColor
@@ -208,9 +360,6 @@ public final class FloatingBarHeaderView: NSView {
         quickSearchField.cell?.isScrollable = true
         quickSearchField.delegate = self
         quickSearchField.setAccessibilityLabel("搜索已打开的文件夹")
-        quickSearchField.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        quickSearchField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        quickSearchField.translatesAutoresizingMaskIntoConstraints = false
         quickSearchField.onFocusStateChanged = { [weak self] focused in
             guard let self else { return }
             self.isSearchFocused = focused
@@ -218,10 +367,9 @@ public final class FloatingBarHeaderView: NSView {
         }
 
         clearQueryButton.pillCornerRadius = 11
-        clearQueryButton.configureIcon(
-            "xmark.circle.fill",
-            pointSize: 14,
-            weight: .regular,
+        clearQueryButton.configureVectorIcon(
+            .xmarkCircleFill,
+            pointSize: 13,
             tintColor: .tertiaryLabelColor,
             accessibilityLabel: "清除搜索关键词"
         )
@@ -230,79 +378,32 @@ public final class FloatingBarHeaderView: NSView {
         clearQueryButton.action = #selector(handleClearClicked)
         clearQueryButton.isHidden = true
 
-        for (button, symbol, label, tip, selector) in [
-            (refreshButton, "arrow.clockwise", "刷新已打开的文件夹", "刷新 (⌘R)", #selector(handleRefreshClicked)),
-            (preferencesButton, "gearshape", "打开偏好设置", "偏好设置 (⌘,)", #selector(handlePreferencesClicked))
-        ] {
-            button.pillCornerRadius = 7
-            button.quietIdleTint = true
-            button.configureIcon(symbol, pointSize: 13, weight: .regular, accessibilityLabel: label)
-            button.toolTip = tip
-            button.target = self
-            button.action = selector
-        }
+        refreshButton.pillCornerRadius = 7
+        refreshButton.quietIdleTint = true
+        refreshButton.configureVectorIcon(.refreshArrows, pointSize: 13, accessibilityLabel: "刷新已打开的文件夹")
+        refreshButton.toolTip = "刷新 (⌘R)"
+        refreshButton.target = self
+        refreshButton.action = #selector(handleRefreshClicked)
 
-        trailingStack.orientation = .horizontal
-        trailingStack.alignment = .centerY
-        trailingStack.spacing = 2
-        trailingStack.detachesHiddenViews = true
-        trailingStack.setHuggingPriority(.required, for: .horizontal)
-        trailingStack.setHuggingPriority(.defaultHigh, for: .vertical)
-        trailingStack.setContentHuggingPriority(.required, for: .horizontal)
-        trailingStack.setContentHuggingPriority(.defaultHigh, for: .vertical)
-        trailingStack.setContentCompressionResistancePriority(.required, for: .horizontal)
-        trailingStack.translatesAutoresizingMaskIntoConstraints = false
-        trailingStack.addArrangedSubview(clearQueryButton)
-        trailingStack.addArrangedSubview(refreshButton)
-        trailingStack.addArrangedSubview(preferencesButton)
-        trailingStack.setCustomSpacing(6, after: clearQueryButton)
+        preferencesButton.pillCornerRadius = 7
+        preferencesButton.quietIdleTint = true
+        preferencesButton.configureVectorIcon(.gear, pointSize: 14, accessibilityLabel: "打开偏好设置")
+        preferencesButton.toolTip = "偏好设置 (⌘,)"
+        preferencesButton.target = self
+        preferencesButton.action = #selector(handlePreferencesClicked)
 
         addSubview(searchIconView)
-        addSubview(loadingIndicator)
+        addSubview(loadingSpinner)
         addSubview(quickSearchField)
-        addSubview(trailingStack)
-
-        let inset = FOSTheme.Metrics.floatingContentInset
-        let iconCenterX = FOSTheme.Metrics.floatingIconColumnCenterX
-        let textLeading = FOSTheme.Metrics.floatingTextColumnLeading
-
-        NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: FOSTheme.searchHeaderHeight),
-
-            // Magnifier (16x16pt, minX = 20, centerX = 28) centers dead-on over 24pt folder icons & 16pt footer icon.
-            searchIconView.centerXAnchor.constraint(equalTo: leadingAnchor, constant: iconCenterX),
-            searchIconView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            searchIconView.widthAnchor.constraint(equalToConstant: 16),
-            searchIconView.heightAnchor.constraint(equalToConstant: 16),
-
-            loadingIndicator.centerXAnchor.constraint(equalTo: searchIconView.centerXAnchor),
-            loadingIndicator.centerYAnchor.constraint(equalTo: searchIconView.centerYAnchor),
-            loadingIndicator.widthAnchor.constraint(equalToConstant: 14),
-            loadingIndicator.heightAnchor.constraint(equalToConstant: 14),
-
-            // Search text leading (X = 48pt) aligns vertically with row title/path and footer context label.
-            quickSearchField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: textLeading),
-            quickSearchField.centerYAnchor.constraint(equalTo: centerYAnchor),
-            quickSearchField.trailingAnchor.constraint(equalTo: trailingStack.leadingAnchor, constant: -8),
-
-            clearQueryButton.widthAnchor.constraint(equalToConstant: 22),
-            clearQueryButton.heightAnchor.constraint(equalToConstant: 22),
-
-            refreshButton.widthAnchor.constraint(equalToConstant: 28),
-            refreshButton.heightAnchor.constraint(equalToConstant: 28),
-
-            preferencesButton.widthAnchor.constraint(equalToConstant: 28),
-            preferencesButton.heightAnchor.constraint(equalToConstant: 28),
-
-            // 28pt button has 6pt internal hover margin around its 16pt gear glyph -> visual glyph maxX = width - 16pt.
-            trailingStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -(inset - 6)),
-            trailingStack.centerYAnchor.constraint(equalTo: centerYAnchor)
-        ])
+        addSubview(clearQueryButton)
+        addSubview(refreshButton)
+        addSubview(preferencesButton)
 
         applyAppearance()
     }
 
     private func applyAppearance() {
+        loadingSpinner.applyAppearance()
         effectiveAppearance.performAsCurrentDrawingAppearance {
             updateSearchIconTint()
             quickSearchField.placeholderAttributedString = NSAttributedString(
@@ -318,12 +419,7 @@ public final class FloatingBarHeaderView: NSView {
     private func updateSearchIconTint() {
         let tint: NSColor = isSearchIconAccented ? .secondaryLabelColor : .tertiaryLabelColor
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            searchIconView.image = FOSTheme.symbolImage(
-                "magnifyingglass",
-                pointSize: 15,
-                weight: .regular,
-                tintColor: tint
-            )
+            searchIconView.image = FOSVectorGlyph.magnifyingGlass.nsImage(size: 16, tintColor: tint)
         }
     }
 
@@ -348,7 +444,11 @@ extension FloatingBarHeaderView: NSTextFieldDelegate {
     public func controlTextDidChange(_ obj: Notification) {
         let text = quickSearchField.stringValue
         currentQuery = text
-        clearQueryButton.isHidden = text.isEmpty
+        let shouldHideClear = text.isEmpty
+        if clearQueryButton.isHidden != shouldHideClear {
+            clearQueryButton.isHidden = shouldHideClear
+            needsLayout = true
+        }
         updateSearchIconTint()
         onQueryChanged?(text)
     }

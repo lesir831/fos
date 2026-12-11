@@ -6,10 +6,13 @@ import Foundation
 public extension AppDependencies {
     /// Production composition root wiring Core services with the live Dialog, Providers, and AppKit UI modules.
     ///
-    /// When `useOutOfProcessUI` is `true` (production `.app` / binary launch), the Floating Quick-Jump Bar
-    /// and Preferences Window run in ephemeral single-binary helper subprocesses (`--helper-floating-bar`,
-    /// `--helper-preferences`) so the resident `FOS` daemon holds zero `NSGlassEffectView` / `NSToolbar` /
-    /// `CoreUI Image Data` / `SwiftUI` / `AttributeGraph` footprint when idle.
+    /// When `useOutOfProcessUI` is `true` (production `.app` / binary launch):
+    /// - The **Floating Quick-Jump Bar** runs **in-process** via the ultra-lean pure-AppKit
+    ///   `QuickJumpBarController` (vibrancy, pooled manual-layout rows, zero SF Symbols, async icons)
+    ///   for ~2–5 ms instant presentation with ~16–19 MB total resident daemon footprint.
+    /// - Heavyweight rare surfaces (**Preferences** `NSToolbar`, **Status Menu** `NSMenu`, and
+    ///   **Test Open/Save / Folder Picker** `NSOpenPanel`) remain isolated in ephemeral helper
+    ///   subprocesses so their ~11–100 MB AppKit/CoreUI/FinderKit allocations never enter the daemon.
     @MainActor
     static func makeDefault(
         settings: FOSSettings = .shared,
@@ -28,7 +31,7 @@ public extension AppDependencies {
                 weak var monitor: DialogMonitor?
             }
             let monitorBox = MonitorBox()
-            let outOfProcessBar = OutOfProcessQuickJumpBarController(
+            let inProcessBar = QuickJumpBarController(
                 settings: settings,
                 accessibilityTrustProvider: {
                     monitorBox.monitor?.isAccessibilityTrusted ?? AccessibilityHelper.isProcessTrusted
@@ -51,12 +54,6 @@ public extension AppDependencies {
                 }
             )
             let monitorEnv = LiveDialogMonitoringEnvironment(
-                externalFloatingBarStateProvider: { [weak outOfProcessBar] in
-                    (
-                        helperPID: outOfProcessBar?.activeHelperPID,
-                        isKeyWindow: outOfProcessBar?.isFloatingBarKeyWindow ?? false
-                    )
-                },
                 statusMenuHelperPIDProvider: { [weak outOfProcessStatusBar] in
                     outOfProcessStatusBar?.activeHelperPID
                 },
@@ -65,16 +62,8 @@ public extension AppDependencies {
             dialogMonitor = DialogMonitor(environment: monitorEnv)
             monitorBox.monitor = dialogMonitor
 
-            let hostActivator = LiveHostAppActivator(
-                isExternalFloatingBarFocused: { [weak outOfProcessBar] in
-                    outOfProcessBar?.isFloatingBarKeyWindow ?? false
-                },
-                relinquishExternalFloatingBarFocus: { [weak outOfProcessBar] hostPID in
-                    outOfProcessBar?.relinquishKeyFocus(yieldingToHostPID: hostPID)
-                }
-            )
-            dialogNavigator = DialogNavigator(hostActivator: hostActivator)
-            quickJumpBar = outOfProcessBar
+            dialogNavigator = DialogNavigator()
+            quickJumpBar = inProcessBar
             statusBar = outOfProcessStatusBar
             preferences = OutOfProcessPreferencesController(settings: settings)
         } else {

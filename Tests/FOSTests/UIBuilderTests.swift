@@ -500,22 +500,21 @@ final class UIBuilderTests: XCTestCase {
         )
         defer { controller.hide() }
 
-        let tableView = controller.viewController.resultsTableView
-        let scrollView = controller.viewController.resultsScrollView
-        XCTAssertEqual(tableView.style, .plain)
-        XCTAssertEqual(tableView.effectiveStyle, .plain)
+        let listView = controller.viewController.resultsListView
 
-        // Case A: 1 row with bottom status toast visible — Row 0 must stay 100% inside scrollView bounds.
+        // Case A: 1 row with bottom status toast visible — Row 0 must stay 100% inside listView bounds.
         let oneEntry = Array(makeSampleEntries().prefix(1))
         controller.show(attachedTo: makeDialog(frame: CGRect(x: 300, y: 400, width: 700, height: 420)), entries: oneEntry, query: "")
         controller.setStatusMessage("Jumping to fos…", isError: false)
         controller.panel.layoutIfNeeded()
 
-        let row0Rect = tableView.rect(ofRow: 0)
-        XCTAssertEqual(row0Rect.minY, 0, accuracy: 0.5)
-        let row0InScroll = scrollView.convert(row0Rect, from: tableView)
-        XCTAssertGreaterThanOrEqual(row0InScroll.minY, scrollView.bounds.minY - 0.5)
-        XCTAssertLessThanOrEqual(row0InScroll.maxY, scrollView.bounds.maxY + 0.5)
+        guard let row0Rect = listView.rectForVisibleEntry(at: 0) else {
+            return XCTFail("Expected visible row 0")
+        }
+        XCTAssertEqual(row0Rect.minY, FOSTheme.listVerticalPadding, accuracy: 0.5)
+        XCTAssertEqual(row0Rect.height, FOSTheme.rowHeight, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(row0Rect.minY, listView.bounds.minY - 0.5)
+        XCTAssertLessThanOrEqual(row0Rect.maxY, listView.bounds.maxY + 0.5)
 
         // Case B: 6 rows (within default maxVisibleRows = 8) — first and last rows must fit without clipping.
         controller.setStatusMessage(nil, isError: false)
@@ -532,10 +531,12 @@ final class UIBuilderTests: XCTestCase {
         controller.updateEntries(sixEntries)
         controller.panel.layoutIfNeeded()
 
-        let firstInScroll = scrollView.convert(tableView.rect(ofRow: 0), from: tableView)
-        let lastInScroll = scrollView.convert(tableView.rect(ofRow: 5), from: tableView)
-        XCTAssertGreaterThanOrEqual(firstInScroll.minY, scrollView.bounds.minY - 0.5)
-        XCTAssertLessThanOrEqual(lastInScroll.maxY, scrollView.bounds.maxY + 0.5)
+        guard let firstRect = listView.rectForVisibleEntry(at: 0),
+              let lastRect = listView.rectForVisibleEntry(at: 5) else {
+            return XCTFail("Expected visible rows 0..5")
+        }
+        XCTAssertGreaterThanOrEqual(firstRect.minY, listView.bounds.minY - 0.5)
+        XCTAssertLessThanOrEqual(lastRect.maxY, listView.bounds.maxY + 0.5)
     }
 
     func testUpdateFavoritePathsPreservesTableRowSelection() {
@@ -550,13 +551,13 @@ final class UIBuilderTests: XCTestCase {
         controller.show(attachedTo: makeDialog(), entries: entries, query: "")
         controller.moveSelectionDown()
         XCTAssertEqual(controller.selectedIndex, 1)
-        XCTAssertEqual(controller.viewController.resultsTableView.selectedRow, 1)
+        XCTAssertEqual(controller.viewController.resultsListView.selectedRow, 1)
 
-        // Updating favorites reloads table data but must keep row 1 visibly selected.
+        // Updating favorites refreshes pooled rows but must keep row 1 visibly selected.
         controller.updateFavoritePaths(["/Users/test/Documents/设计文档"])
         XCTAssertEqual(controller.selectedIndex, 1)
-        XCTAssertEqual(controller.viewController.resultsTableView.selectedRow, 1)
-        let rowView = controller.viewController.resultsTableView.rowView(atRow: 1, makeIfNecessary: true)
+        XCTAssertEqual(controller.viewController.resultsListView.selectedRow, 1)
+        let rowView = controller.viewController.resultsListView.visibleRowView(forEntryIndex: 1)
         XCTAssertEqual(rowView?.isSelected, true)
     }
 
@@ -1405,9 +1406,9 @@ final class UIBuilderTests: XCTestCase {
             accessibilityTrustProvider: { true },
             idleReclaimDelay: 0.08
         )
-        defer { controller.hide() }
+        defer { controller.reclaimIdleResources() }
 
-        // Starts unmaterialized: zero NSPanel / NSGlassEffectView / CoreAnimation overhead at launch.
+        // Starts unmaterialized: zero NSPanel / CoreAnimation overhead at init.
         XCTAssertFalse(controller.isPanelLoaded)
 
         // Updating pure-Swift state while hidden must NOT materialize the floating panel.
@@ -1418,17 +1419,36 @@ final class UIBuilderTests: XCTestCase {
         controller.hide()
         XCTAssertFalse(controller.isPanelLoaded)
 
-        // Showing a dialog materializes the panel on demand and replays state cleanly.
+        // Offscreen pre-warm materializes the lean panel without showing it or allocating fieldEditor.
+        controller.prewarmOffscreen()
+        XCTAssertTrue(controller.isPanelLoaded)
+        XCTAssertFalse(controller.isVisible)
+        XCTAssertNil(controller.panel.fieldEditor(false, for: controller.viewController.searchField))
+
+        // Showing a dialog displays instantaneously at alphaValue == 1.0 with preserved state.
         controller.show(attachedTo: makeDialog(), entries: makeSampleEntries(), query: "")
         XCTAssertTrue(controller.isPanelLoaded)
         XCTAssertTrue(controller.isVisible)
+        XCTAssertEqual(controller.panel.alphaValue, 1.0, accuracy: 0.001)
         XCTAssertEqual(controller.displayedEntries.count, 4)
 
-        // Hiding schedules idle reclamation; after delay, panel & icon caches are released.
+        // Populate >16 entries in FolderIconCache to verify idle maintenance trims to <= 16.
+        for i in 0..<20 {
+            _ = FolderIconCache.shared.icon(forPath: "/nonexistent/fos-trim-\(i)", size: NSSize(width: 24, height: 24))
+        }
+        XCTAssertGreaterThan(FolderIconCache.shared.cachedCount, 16)
+
+        // Hiding keeps the lean panel warm in RAM for instant ~2-5ms reopen and trims caches after delay.
         controller.hide()
         XCTAssertFalse(controller.isVisible)
-        try? await Task.sleep(nanoseconds: 280_000_000)
-        XCTAssertFalse(controller.isPanelLoaded, "Hidden panel should be reclaimed after idleReclaimDelay")
+        XCTAssertTrue(controller.isPanelLoaded, "Lean panel should stay warm while hidden")
+        try? await Task.sleep(nanoseconds: 220_000_000)
+        XCTAssertTrue(controller.isPanelLoaded, "Idle maintenance trims caches without destroying warm panel")
+        XCTAssertLessThanOrEqual(FolderIconCache.shared.cachedCount, 16)
+
+        // Explicit sleep reclamation tears down panel & clears icon caches completely.
+        controller.reclaimIdleResources()
+        XCTAssertFalse(controller.isPanelLoaded, "reclaimIdleResources must release panel on system/screen sleep")
         XCTAssertEqual(FolderIconCache.shared.cachedCount, 0)
         XCTAssertEqual(AppIconCache.shared.cachedCount, 0)
 

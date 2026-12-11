@@ -127,6 +127,8 @@ public final class FloatingBarPanel: NSPanel {
         worksWhenModal = true
         isReleasedWhenClosed = false
         animationBehavior = .none
+        autorecalculatesKeyViewLoop = false
+        initialFirstResponder = nil
     }
 
     public override var canBecomeKey: Bool {
