@@ -1,0 +1,16 @@
+# SwiftPM & Xcode build artifacts
+.build/
+.swiftpm/
+build/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+
+# macOS Finder metadata
+.DS_Store
+._*
+
+# Logs & temporary files
+*.log
+*.tmp
