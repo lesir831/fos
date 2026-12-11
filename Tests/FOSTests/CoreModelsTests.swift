@@ -716,15 +716,27 @@ final class CoreModelsTests: XCTestCase {
             kind: .finder,
             entries: [FolderEntry(url: URL(fileURLWithPath: "/tmp/stale-finder", isDirectory: true), source: .finder, isActive: true)]
         )
-        // Intentionally long 30s TTL cache to prove dialogDidAppear ALWAYS bypasses cache
-        let aggregator = ProviderAggregator(providers: [finder], cacheTTL: 30.0)
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = Date(timeIntervalSince1970: 1_700_000_000)
+            func now() -> Date { lock.withLock { value } }
+            func advance(by seconds: TimeInterval) { lock.withLock { value = value.addingTimeInterval(seconds) } }
+        }
+        let clock = ClockBox()
+
+        // Intentionally long 30s TTL cache with 1.0s smart freshness window:
+        // verifies Seam A (`dialogDidAppear` uses `forceRefresh: false`, manual refresh uses `forceRefresh: true`).
+        let aggregator = ProviderAggregator(
+            providers: [finder],
+            cacheTTL: 30.0,
+            freshRefreshWindow: 1.0,
+            now: { clock.now() },
+            notificationCenter: NotificationCenter(),
+            workspaceNotificationCenter: nil,
+            distributedNotificationCenter: nil
+        )
         _ = await aggregator.fetchAllFolders(enabledKinds: settings.effectiveEnabledSources, favorites: [], recents: [])
         XCTAssertEqual(finder.fetchCount, 1)
-
-        // User opens a new folder in Finder while cache is still warm
-        finder.setEntries([
-            FolderEntry(url: URL(fileURLWithPath: "/tmp/fresh-finder", isDirectory: true), source: .finder, isActive: true)
-        ])
 
         let tracker = PlaceholderDialogTracker()
         let bar = CapturingBar()
@@ -752,11 +764,134 @@ final class CoreModelsTests: XCTestCase {
             dialogKind: .open,
             frame: CGRect(x: 100, y: 200, width: 700, height: 480)
         )
+
+        // 1. Clean & < 1.0s fresh: dialogDidAppear skips redundant live AE burst cleanly (0 extra fetches).
+        clock.advance(by: 0.3)
+        appDelegate.dialogTracker(tracker, dialogDidAppear: dialog)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(finder.fetchCount, 1, "Clean & <1.0s fresh provider must skip redundant live AE on dialogDidAppear")
+        XCTAssertEqual(bar.lastUpdatedEntries.map(\.entry.path), ["/tmp/stale-finder"])
+
+        // 2. Dirty within < 1.0s & 30s TTL: dialogDidAppear queries live immediately.
+        finder.setEntries([
+            FolderEntry(url: URL(fileURLWithPath: "/tmp/dirty-finder", isDirectory: true), source: .finder, isActive: true)
+        ])
+        aggregator.markDirty(.finder)
         appDelegate.dialogTracker(tracker, dialogDidAppear: dialog)
         try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(finder.fetchCount, 2, "Dirty provider must refresh live on dialogDidAppear bypassing 30s TTL")
+        XCTAssertEqual(bar.lastUpdatedEntries.map(\.entry.path), ["/tmp/dirty-finder"])
 
-        XCTAssertEqual(finder.fetchCount, 2, "dialogDidAppear must force-refresh and bypass TTL cache")
+        // 3. Clean & >= 1.0s stale (still well inside 30s TTL): dialogDidAppear bypasses 30s TTL and refreshes live.
+        finder.setEntries([
+            FolderEntry(url: URL(fileURLWithPath: "/tmp/fresh-finder", isDirectory: true), source: .finder, isActive: true)
+        ])
+        clock.advance(by: 1.2)
+        appDelegate.dialogTracker(tracker, dialogDidAppear: dialog)
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(finder.fetchCount, 3, "Stale (>=1.0s) provider must bypass 30s TTL cache on dialogDidAppear")
         XCTAssertEqual(bar.lastUpdatedEntries.map(\.entry.path), ["/tmp/fresh-finder"])
+
+        // 4. Manual refresh while clean & < 1.0s fresh: forceRefresh: true ALWAYS queries live.
+        finder.setEntries([
+            FolderEntry(url: URL(fileURLWithPath: "/tmp/manual-finder", isDirectory: true), source: .finder, isActive: true)
+        ])
+        clock.advance(by: 0.1)
+        appDelegate.quickJumpBarDidRequestRefresh(bar)
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(finder.fetchCount, 4, "Manual refresh must pass forceRefresh: true and query live even when <1.0s fresh")
+        XCTAssertEqual(bar.lastUpdatedEntries.map(\.entry.path), ["/tmp/manual-finder"])
+    }
+
+    @MainActor
+    func testAppDelegatePreservesNavigationErrorToastWhenDialogReconcilesAfterFailure() async {
+        final class ReEmittingTracker: DialogTracking {
+            weak var delegate: (any DialogTrackingDelegate)?
+            var activeDialog: OpenSaveDialogInfo?
+            var isRunning: Bool = true
+            var isAccessibilityTrusted: Bool = true
+            var dialogToReEmit: OpenSaveDialogInfo?
+
+            func requestAccessibilityPermission() -> Bool { true }
+            func start() { isRunning = true }
+            func stop() { isRunning = false }
+            func refreshNow() {
+                if let dialog = dialogToReEmit {
+                    activeDialog = dialog
+                    delegate?.dialogTracker(self, dialogDidAppear: dialog)
+                }
+            }
+        }
+
+        struct FailingNavigator: DialogNavigating {
+            func navigate(dialog: OpenSaveDialogInfo, to url: URL) async throws {
+                throw DialogNavigationError.goToSheetDidNotAppear
+            }
+        }
+
+        final class ToastSpyBar: QuickJumpBarControlling {
+            weak var delegate: (any QuickJumpBarDelegate)?
+            var isVisible: Bool = false
+            var currentQuery: String = ""
+            var lastStatusMessage: String?
+            var lastStatusIsError: Bool = false
+
+            func show(attachedTo dialog: OpenSaveDialogInfo, entries: [ScoredFolderEntry], query: String) {
+                isVisible = true
+                currentQuery = query
+            }
+            func updatePosition(for dialog: OpenSaveDialogInfo) {}
+            func updateEntries(_ entries: [ScoredFolderEntry]) {}
+            func updateFavoritePaths(_ favoritePaths: Set<String>) {}
+            func setLoading(_ isLoading: Bool) {}
+            func setStatusMessage(_ message: String?, isError: Bool) {
+                lastStatusMessage = message
+                lastStatusIsError = isError
+            }
+            func focusSearchField() {}
+            func hide() { isVisible = false }
+        }
+
+        let suiteName = "net.lesir.fos.tests.naverr.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            return XCTFail("Could not create isolated UserDefaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = FOSSettings(userDefaults: defaults, syncLaunchAtLoginWithSystem: false)
+        let tracker = ReEmittingTracker()
+        let bar = ToastSpyBar()
+        let deps = AppDependencies(
+            settings: settings,
+            matcher: FuzzyMatcher(),
+            dialogTracker: tracker,
+            dialogNavigator: FailingNavigator(),
+            folderAggregator: PlaceholderFolderAggregator(),
+            quickJumpBar: bar,
+            statusBar: PlaceholderStatusBarController(),
+            preferences: PlaceholderPreferencesController()
+        )
+        let appDelegate = AppDelegate(dependencies: deps, liveRefreshInterval: 0, screenLockChecker: { false })
+        tracker.delegate = appDelegate
+        defer { appDelegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification)) }
+
+        let dialog = OpenSaveDialogInfo(
+            pid: 7002,
+            appBundleID: "com.apple.TextEdit",
+            appName: "TextEdit",
+            dialogKind: .open,
+            frame: CGRect(x: 100, y: 200, width: 700, height: 480)
+        )
+        tracker.activeDialog = dialog
+        tracker.dialogToReEmit = dialog
+        appDelegate.dialogTracker(tracker, dialogDidAppear: dialog)
+
+        let entry = FolderEntry(url: URL(fileURLWithPath: "/tmp", isDirectory: true), source: .finder)
+        appDelegate.quickJumpBar(bar, didSelectEntry: entry)
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        XCTAssertTrue(bar.lastStatusIsError, "Error toast must not be wiped out by dialog reconciliation after failure")
+        XCTAssertNotNil(bar.lastStatusMessage)
     }
 
     @MainActor

@@ -315,6 +315,31 @@ final class HelperIPCTests: XCTestCase {
         XCTAssertTrue(deps.quickJumpBar is QuickJumpBarController)
         XCTAssertTrue(deps.statusBar is OutOfProcessStatusBarController)
         XCTAssertTrue(deps.preferences is OutOfProcessPreferencesController)
+
+        // Verify live DialogMonitor environment keeps floatingBarHelperPID == nil (in-process bar)
+        // and leaves NSApp.mainMenu nil in production out-of-process-chrome daemon mode.
+        let liveEnv = LiveDialogMonitoringEnvironment()
+        XCTAssertNil(liveEnv.floatingBarHelperPID)
+
+        let savedMainMenu = NSApp.mainMenu
+        NSApp.mainMenu = nil
+        defer { NSApp.mainMenu = savedMainMenu }
+
+        let mockDeps = AppDependencies(
+            settings: settings,
+            matcher: FuzzyMatcher(),
+            dialogTracker: PlaceholderDialogTracker(),
+            dialogNavigator: PlaceholderDialogNavigator(),
+            folderAggregator: PlaceholderFolderAggregator(),
+            quickJumpBar: QuickJumpBarController(settings: settings),
+            statusBar: OutOfProcessStatusBarController(settings: settings, executableURLProvider: { URL(fileURLWithPath: "/usr/bin/true") }),
+            preferences: OutOfProcessPreferencesController(settings: settings, executableURLProvider: { URL(fileURLWithPath: "/usr/bin/true") })
+        )
+        let appDelegate = AppDelegate(dependencies: mockDeps, liveRefreshInterval: 0, screenLockChecker: { true })
+        appDelegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        defer { appDelegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification)) }
+
+        XCTAssertNil(NSApp.mainMenu, "Daemon mode with out-of-process Status Menu & Preferences must keep NSApp.mainMenu == nil")
     }
 
     @MainActor

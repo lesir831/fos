@@ -154,6 +154,9 @@ public final class FloatingBarPanel: NSPanel {
     }
 
     public override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            armSearchFieldForMouseDown(atWindowLocation: event.locationInWindow)
+        }
         if event.type == .keyDown {
             if shouldInterceptNavigationKey(event), onKeyDown?(event) == true {
                 return
@@ -163,6 +166,24 @@ public final class FloatingBarPanel: NSPanel {
             }
         }
         super.sendEvent(event)
+    }
+
+    /// Arms `QuickJumpSearchField.allowsAutomaticFirstResponder` when a left-mouse-down targets
+    /// the search field so AppKit's `NSPanel.sendEvent` (`becomesKeyOnlyIfNeeded` -> `makeKey`)
+    /// focuses the field cleanly on the very first click while keeping passive `show()` lazy.
+    @discardableResult
+    func armSearchFieldForMouseDown(atWindowLocation locationInWindow: NSPoint) -> Bool {
+        guard let contentView else { return false }
+        let point = contentView.superview?.convert(locationInWindow, from: nil) ?? locationInWindow
+        var node = contentView.hitTest(point)
+        while let current = node {
+            if let searchField = current as? QuickJumpSearchField {
+                searchField.allowsAutomaticFirstResponder = true
+                return true
+            }
+            node = current.superview
+        }
+        return false
     }
 
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {

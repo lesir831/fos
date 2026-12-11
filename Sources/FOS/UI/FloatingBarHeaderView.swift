@@ -99,12 +99,19 @@ final class QuickJumpSearchField: NSTextField {
         allowsAutomaticFirstResponder && super.acceptsFirstResponder
     }
 
+    override var needsPanelToBecomeKey: Bool {
+        true
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
     }
 
     override func mouseDown(with event: NSEvent) {
         allowsAutomaticFirstResponder = true
+        if let window, !window.isKeyWindow {
+            window.makeKey()
+        }
         super.mouseDown(with: event)
     }
 

@@ -71,6 +71,16 @@ public final class FolderCellView: NSView {
         true
     }
 
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, frame.contains(point) else { return nil }
+        let localPoint = convert(point, from: superview)
+        if !favoriteButton.isHidden && favoriteButton.alphaValue > 0.01,
+           let favHit = favoriteButton.hitTest(localPoint) {
+            return favHit
+        }
+        return self
+    }
+
     public override func prepareForReuse() {
         super.prepareForReuse()
         currentScoredEntry = nil
@@ -728,7 +738,8 @@ public final class QuickJumpListView: NSView {
 
     public override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        if let hitView = hitTest(point), isInsideEmbeddedControl(hitView) {
+        let superviewPoint = superview?.convert(event.locationInWindow, from: nil) ?? point
+        if let hitView = hitTest(superviewPoint), isInsideEmbeddedControl(hitView) {
             super.mouseDown(with: event)
             return
         }
@@ -791,6 +802,10 @@ public final class QuickJumpListView: NSView {
     func isInsideEmbeddedControl(_ view: NSView) -> Bool {
         var current: NSView? = view
         while let node = current, node !== self {
+            if let textField = node as? NSTextField, !textField.isEditable && !textField.isSelectable {
+                current = node.superview
+                continue
+            }
             if node is NSControl {
                 return true
             }

@@ -618,9 +618,24 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
            keyWindow.isVisible {
             return true
         }
-        return app.windows.contains {
+        if app.windows.contains(where: {
             $0.identifier == FOSWindowIdentifiers.floatingBarPanel && $0.isVisible && $0.isKeyWindow
+        }) {
+            return true
         }
+        // In-process floating bar focus guard: when FOS itself (`ownPID`) becomes frontmost with
+        // no non-dialog FOS window focused (e.g., user clicked a filter pill/control inside the
+        // non-activating panel, `didActivateApplication` fired before `FloatingBarPanel.didBecomeKey`,
+        // or `DialogNavigator` just relinquished key focus while handing activation back to the host),
+        // keep tracking the foreign dialog while `FOSFloatingBarPanel` is visible on screen.
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == ownPID,
+           !isOwnNonDialogWindowFocused,
+           app.windows.contains(where: {
+               $0.identifier == FOSWindowIdentifiers.floatingBarPanel && $0.isVisible
+           }) {
+            return true
+        }
+        return false
     }
 
     public var isOwnNonDialogWindowFocused: Bool {
@@ -955,7 +970,9 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
         // Untrusted-Accessibility fallback for out-of-process Test Open/Save dialogs.
         if let helperDialog = testDialogHelper.activeOutOfProcessDialog,
            let frontmost = NSWorkspace.shared.frontmostApplication,
-           frontmost.processIdentifier == helperDialog.pid || frontmost.processIdentifier == floatingBarHelperPID {
+           frontmost.processIdentifier == helperDialog.pid
+            || frontmost.processIdentifier == floatingBarHelperPID
+            || (!isAccessibilityTrusted && frontmost.processIdentifier == ownPID && isOwnFloatingBarFocused) {
             return helperDialog
         }
         return nil

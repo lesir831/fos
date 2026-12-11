@@ -53,7 +53,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cachedEntries: [FolderEntry] = []
     private var lastProviderStatusSummaries: [ProviderStatusSummary] = []
     private var lastStatusDisplaySignature: StatusDisplaySignature?
-    private var lastLiveRefreshCompletedUptime: TimeInterval?
     private var currentQuery: String = ""
     private var isDismissedForCurrentDialog: Bool = false
     private var isNavigating: Bool = false
@@ -357,7 +356,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             self.startFolderRefresh(
                 showLoadingIndicator: false,
-                forceRefresh: true,
+                forceRefresh: false,
                 onlyUpdateUIOnChange: true,
                 coalesceIfInFlight: true
             )
@@ -454,11 +453,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         refreshTask = Task { [weak self] in
             let entries: [FolderEntry]
-            if forceRefresh, let providerAggregator = aggregator as? ProviderAggregator {
+            if let providerAggregator = aggregator as? ProviderAggregator {
                 entries = await providerAggregator.refreshAllFoldersStreaming(
                     enabledKinds: enabledKinds,
                     favorites: favorites,
                     recents: recents,
+                    forceRefresh: forceRefresh,
                     onPartialUpdate: { [weak self] partialEntries in
                         Task { @MainActor [weak self] in
                             guard let self, self.refreshGeneration == generation, self.isRefreshInFlight else { return }
@@ -482,9 +482,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self, self.refreshGeneration == generation else { return }
                 self.isRefreshInFlight = false
                 self.refreshTask = nil
-                if forceRefresh {
-                    self.lastLiveRefreshCompletedUptime = ProcessInfo.processInfo.systemUptime
-                }
 
                 self.applyRefreshedEntries(
                     entries,
@@ -710,7 +707,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 FOSLogger.app.info("Automation permission resolved for \(bundleID) (status=\(status)); forcing folder refresh")
                 (self.dependencies.folderAggregator as? ProviderAggregator)?.invalidateCache()
-                self.lastLiveRefreshCompletedUptime = nil
                 self.refreshFolders(showLoadingIndicator: false, forceRefresh: true)
             }
         }
@@ -727,12 +723,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 FOSLogger.providers.info("File manager lifecycle changed: \(bundleID)")
                 self.syncProactiveFileManagerWatcher()
-                (self.dependencies.folderAggregator as? ProviderAggregator)?.invalidateCache()
-                self.lastLiveRefreshCompletedUptime = nil
+                if let kind = FileManagerKind.from(bundleIdentifier: bundleID) {
+                    (self.dependencies.folderAggregator as? ProviderAggregator)?.markDirty(kind)
+                } else {
+                    (self.dependencies.folderAggregator as? ProviderAggregator)?.invalidateCache()
+                }
                 self.updateStatusDisplays()
                 self.startFolderRefresh(
                     showLoadingIndicator: false,
-                    forceRefresh: true,
+                    forceRefresh: false,
                     onlyUpdateUIOnChange: true,
                     coalesceIfInFlight: true
                 )
@@ -805,7 +804,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 self.syncProactiveFileManagerWatcher()
                 (self.dependencies.folderAggregator as? ProviderAggregator)?.invalidateCache()
-                self.lastLiveRefreshCompletedUptime = nil
                 self.startFolderRefresh(
                     showLoadingIndicator: false,
                     forceRefresh: true,
@@ -843,17 +841,28 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let watchedBundleIDs = Set(FileManagerKind.fileManagerApps.flatMap(\.bundleIdentifiers))
         let ownPID = ProcessInfo.processInfo.processIdentifier
 
-        let isDialogHost = (processIdentifier != nil) && (
+        let isDirectDialogHost = (processIdentifier != nil) && (
             processIdentifier == dialog.pid ||
-            processIdentifier == dialog.hostAppPID ||
-            processIdentifier == ownPID
+            processIdentifier == dialog.hostAppPID
         )
+        let isOwnFloatingBarActivation = (processIdentifier == ownPID) && !isDirectDialogHost
         let isWatchedFileManager = bundleIdentifier.map { watchedBundleIDs.contains($0) } ?? false
 
-        guard isDialogHost || isWatchedFileManager else { return }
+        guard isDirectDialogHost || isOwnFloatingBarActivation || isWatchedFileManager else { return }
+
+        if isOwnFloatingBarActivation {
+            // Clicking into the in-process floating bar while a foreign dialog is active should
+            // respect ProviderAggregator's dirty/freshness tracking rather than forcing a full AE burst.
+            startFolderRefresh(
+                showLoadingIndicator: false,
+                forceRefresh: false,
+                onlyUpdateUIOnChange: true,
+                coalesceIfInFlight: true
+            )
+            return
+        }
 
         (dependencies.folderAggregator as? ProviderAggregator)?.invalidateCache()
-        lastLiveRefreshCompletedUptime = nil
         startFolderRefresh(
             showLoadingIndicator: false,
             forceRefresh: true,
@@ -862,19 +871,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    /// Handles switching away from Finder, QSpace, or Bloom: immediately invalidates cache and
-    /// refreshes open folders so the floating bar, menu bar, and pre-warmed cache reflect newly
-    /// opened/navigated directories without waiting for manual refresh or the next poll tick.
+    /// Handles switching away from Finder, QSpace, or Bloom: immediately marks that file manager
+    /// dirty and refreshes open folders so the floating bar, menu bar, and pre-warmed cache reflect
+    /// newly opened/navigated directories without waking clean, freshly-refreshed sibling providers.
     func handleWorkspaceApplicationDeactivated(bundleIdentifier: String?) {
         guard dependencies.settings.isEnabled, !isNavigating else { return }
         let watchedBundleIDs = Set(FileManagerKind.fileManagerApps.flatMap(\.bundleIdentifiers))
         guard let bundleIdentifier, watchedBundleIDs.contains(bundleIdentifier) else { return }
 
-        (dependencies.folderAggregator as? ProviderAggregator)?.invalidateCache()
-        lastLiveRefreshCompletedUptime = nil
+        if let kind = FileManagerKind.from(bundleIdentifier: bundleIdentifier) {
+            (dependencies.folderAggregator as? ProviderAggregator)?.markDirty(kind)
+        } else {
+            (dependencies.folderAggregator as? ProviderAggregator)?.invalidateCache()
+        }
         startFolderRefresh(
             showLoadingIndicator: false,
-            forceRefresh: true,
+            forceRefresh: false,
             onlyUpdateUIOnChange: true,
             coalesceIfInFlight: true
         )
@@ -1007,14 +1019,12 @@ extension AppDelegate: DialogTrackingDelegate {
         )
 
         // Non-blocking background verification refresh AFTER show():
-        // If AppDelegate already completed a fresh live refresh within the last 0.8s (e.g. from
-        // `workspaceDeactivate` when switching out of Finder/QSpace), respect ProviderAggregator's
-        // TTL cache (`forceRefresh: false`); otherwise force a coalesced live delta refresh.
-        let nowUptime = ProcessInfo.processInfo.systemUptime
-        let recentlyRefreshed = lastLiveRefreshCompletedUptime.map { (nowUptime - $0) < 0.8 } ?? false
+        // Delegates freshness/dirtiness directly to `ProviderAggregator.refreshAllFoldersStreaming(..., forceRefresh: false)`
+        // so clean providers refreshed within `< 1.0s` skip redundant live AE bursts completely while
+        // dirty or stale providers refresh progressively with in-flight coalescing.
         startFolderRefresh(
             showLoadingIndicator: !hasPrewarmedEntries,
-            forceRefresh: !recentlyRefreshed,
+            forceRefresh: false,
             onlyUpdateUIOnChange: hasPrewarmedEntries,
             coalesceIfInFlight: true
         )
@@ -1100,8 +1110,10 @@ extension AppDelegate: QuickJumpBarDelegate {
                     self.isNavigating = false
                     self.navigationTask = nil
                     FOSLogger.navigation.error("Navigation to \(entry.path) failed: \(error.localizedDescription)")
-                    self.dependencies.quickJumpBar.setStatusMessage(error.localizedDescription, isError: true)
                     self.reconcileActiveDialogAfterNavigation()
+                    if self.currentDialog != nil, !self.isDismissedForCurrentDialog, self.dependencies.quickJumpBar.isVisible {
+                        self.dependencies.quickJumpBar.setStatusMessage(error.localizedDescription, isError: true)
+                    }
                 }
             }
         }

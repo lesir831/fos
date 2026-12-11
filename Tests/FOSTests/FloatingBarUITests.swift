@@ -1127,4 +1127,72 @@ final class FloatingBarUITests: XCTestCase {
         XCTAssertNotNil(finderCG)
         XCTAssertNotNil(appCache.cachedSourceIconCGImage(for: .finder, side: 16))
     }
+
+    func testFirstClickRowHitTestRoutesTitleClicksToRowAndStarClicksToButtonAndArmsSearchField() {
+        let controller = makeController()
+        defer { controller.reclaimIdleResources() }
+
+        let entries = makeEntries(count: 3)
+        controller.updateFavoritePaths([entries[0].entry.path])
+        controller.show(attachedTo: makeDialog(), entries: entries, query: "")
+        controller.panel.layoutIfNeeded()
+
+        let vc = controller.viewController
+        let listView = vc.resultsListView
+
+        // 1. Standalone static label NSTextField is NOT an interactive embedded control, while buttons
+        //    (and labels nested inside buttons) ARE embedded controls.
+        let standaloneLabel = NSTextField(labelWithString: "Folder Title")
+        XCTAssertFalse(listView.isInsideEmbeddedControl(standaloneLabel))
+
+        guard let row0 = listView.visibleRowView(forEntryIndex: 0) else {
+            return XCTFail("Expected visible row 0")
+        }
+
+        // 2. Clicking on row title/path text hits FolderCellView (acceptsFirstMouse == true) and triggers row click.
+        let titleMidInList = row0.convert(
+            NSPoint(x: row0.titleTextField.frame.midX, y: row0.titleTextField.frame.midY),
+            to: listView
+        )
+        let titleHit = row0.hitTest(titleMidInList)
+        XCTAssertTrue(titleHit === row0, "Clicks on static title/path text must route to FolderCellView for reliable first-click jump")
+        XCTAssertEqual(titleHit?.acceptsFirstMouse(for: nil), true)
+
+        // 3. Clicking on visible favorite star hits favoriteButton directly (not FolderCellView).
+        let starMidInList = row0.convert(
+            NSPoint(x: row0.favoriteStarButton.frame.midX, y: row0.favoriteStarButton.frame.midY),
+            to: listView
+        )
+        let starHit = row0.hitTest(starMidInList)
+        XCTAssertTrue(starHit === row0.favoriteStarButton, "Clicks on visible favorite star must hit favoriteButton directly")
+        XCTAssertTrue(listView.isInsideEmbeddedControl(row0.favoriteStarButton))
+
+        // 4. First click inside QuickJumpSearchField on a passive non-key FloatingBarPanel arms
+        //    allowsAutomaticFirstResponder before AppKit dispatches mouseDown so 1 click focuses search.
+        guard let searchField = vc.searchField as? QuickJumpSearchField else {
+            return XCTFail("Expected QuickJumpSearchField")
+        }
+        XCTAssertFalse(searchField.allowsAutomaticFirstResponder, "Passive show must keep automatic first responder disarmed")
+        XCTAssertTrue(searchField.needsPanelToBecomeKey, "Search field must declare needsPanelToBecomeKey for single-click focus")
+
+        let searchCenterInWindow = searchField.convert(
+            NSPoint(x: searchField.bounds.midX, y: searchField.bounds.midY),
+            to: nil
+        )
+        XCTAssertTrue(
+            controller.panel.armSearchFieldForMouseDown(atWindowLocation: searchCenterInWindow),
+            "Left-mouse-down over search field must arm allowsAutomaticFirstResponder before AppKit dispatches mouseDown"
+        )
+        XCTAssertTrue(searchField.allowsAutomaticFirstResponder)
+        XCTAssertTrue(searchField.acceptsFirstResponder)
+
+        // Clicking outside the search field (e.g. on row 0) must NOT arm automatic search focus.
+        vc.headerView.disarmAutomaticSearchFocus()
+        let row0CenterInWindow = row0.convert(
+            NSPoint(x: row0.bounds.midX, y: row0.bounds.midY),
+            to: nil
+        )
+        XCTAssertFalse(controller.panel.armSearchFieldForMouseDown(atWindowLocation: row0CenterInWindow))
+        XCTAssertFalse(searchField.allowsAutomaticFirstResponder)
+    }
 }
