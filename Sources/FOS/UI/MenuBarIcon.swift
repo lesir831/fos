@@ -3,6 +3,10 @@ import AppKit
 extension FOSTheme {
     /// The winking window rendered as a status-item mask. AppKit chooses its tint and backing scale.
     public static func menuBarIconImage() -> NSImage {
+        menuBarIconImage(eyeOpenness: 0)
+    }
+
+    static func menuBarIconImage(eyeOpenness: CGFloat) -> NSImage {
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
             context.setFillColor(gray: 0, alpha: 1)
@@ -16,14 +20,7 @@ extension FOSTheme {
             context.addPath(pane)
             context.addEllipse(in: CGRect(x: 5.5, y: 5.7, width: 2.7, height: 3.8))
 
-            // Cut a broad wink into the pane so it stays open on a 1× display.
-            context.move(to: CGPoint(x: 9.4, y: 7.9))
-            context.addQuadCurve(to: CGPoint(x: 11.0, y: 6.0), control: CGPoint(x: 9.8, y: 6.4))
-            context.addQuadCurve(to: CGPoint(x: 12.9, y: 6.9), control: CGPoint(x: 12.2, y: 5.7))
-            context.addQuadCurve(to: CGPoint(x: 12.0, y: 7.8), control: CGPoint(x: 13.5, y: 8.3))
-            context.addQuadCurve(to: CGPoint(x: 10.6, y: 8.3), control: CGPoint(x: 11.2, y: 7.2))
-            context.addQuadCurve(to: CGPoint(x: 9.4, y: 7.9), control: CGPoint(x: 9.0, y: 9.4))
-            context.closePath()
+            IconWink.addEye(to: context, openness: eyeOpenness)
             context.drawPath(using: .eoFill)
 
             // Keep clear space between the floating shortcut bar and the lower edge of the pane.

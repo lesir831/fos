@@ -734,6 +734,42 @@ final class UIBuilderTests: XCTestCase {
         }
     }
 
+    func testMenuBarWinksDuringMenuTrackingAndRestoresThePausedTemplate() throws {
+        settings.isEnabled = false
+        // Exercise the real button action without launching a subprocess in the test runner.
+        var executable: URL? = Bundle.main.executableURL
+        let external = OutOfProcessStatusBarController(settings: settings, executableURLProvider: { executable })
+        let local = StatusBarController(settings: settings)
+        external.setup()
+        local.setup()
+        defer {
+            external.teardown()
+            local.teardown()
+        }
+        executable = nil
+        let button = try XCTUnwrap(external.statusItem?.button)
+        let fallback = try XCTUnwrap(local.statusItem?.button)
+        let original = try XCTUnwrap(button.image)
+        let fallbackOriginal = try XCTUnwrap(fallback.image)
+        let menu = local.menu
+        XCTAssertTrue(button.sendAction(button.action, to: button.target))
+        local.menuWillOpen(menu)
+        let deadline = Date(timeIntervalSinceNow: 0.12)
+        while Date() < deadline, RunLoop.main.run(mode: .eventTracking, before: deadline) {}
+        XCTAssertEqual(button.image === original, FOSTheme.prefersReducedMotion)
+        XCTAssertEqual(fallback.image === fallbackOriginal, FOSTheme.prefersReducedMotion)
+        for item in [button, fallback] {
+            XCTAssertTrue(item.image?.isTemplate == true)
+            XCTAssertEqual(item.image?.size, NSSize(width: 18, height: 18))
+            XCTAssertTrue(item.appearsDisabled)
+        }
+        local.menuDidClose(menu)
+        local.teardown()
+        XCTAssertTrue(fallback.image === fallbackOriginal)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.45))
+        XCTAssertTrue(button.image === original)
+    }
+
     func testStatusBarControllerSetupMenuAndStateUpdates() {
         final class SpyStatusDelegate: StatusBarDelegate {
             var toggleCount = 0
@@ -868,6 +904,29 @@ final class UIBuilderTests: XCTestCase {
     }
 
     // MARK: - 4. PreferencesWindowController Tests
+
+    func testAboutIconClickWinksAndRestoresOriginalArtwork() throws {
+        let halo = AboutIconHaloView()
+        let button = try XCTUnwrap(halo.subviews.compactMap { $0 as? NSButton }.first)
+        // The SwiftPM test runner has its own application icon.
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let icon = try XCTUnwrap(NSImage(contentsOf: root.appendingPathComponent("Resources/AppIcon/AppIcon.iconset/icon_256x256.png")))
+        let original = FOSTheme.rasterizedImage(from: icon, size: NSSize(width: 128, height: 128))
+        button.image = original
+        XCTAssertTrue(button.sendAction(button.action, to: button.target))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.18))
+        let frame = try XCTUnwrap(button.image)
+        XCTAssertEqual(frame === original, FOSTheme.prefersReducedMotion)
+        let before = try XCTUnwrap(original.representations.first as? NSBitmapImageRep)
+        let during = try XCTUnwrap(frame.representations.first as? NSBitmapImageRep)
+        XCTAssertEqual(before.colorAt(x: 111, y: 120), during.colorAt(x: 111, y: 120))
+        if !FOSTheme.prefersReducedMotion {
+            XCTAssertNotEqual(before.colorAt(x: 142, y: 124), during.colorAt(x: 142, y: 124))
+        }
+        XCTAssertTrue(button.sendAction(button.action, to: button.target))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.45))
+        XCTAssertTrue(button.image === original)
+    }
 
     func testPreferencesWindowControllerCreationTabsAndSettingsBindings() {
         let controller = PreferencesWindowController(

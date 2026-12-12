@@ -6,7 +6,7 @@
 
 一款原生 macOS（仅支持 Apple Silicon `arm64`）AppKit 效率工具，灵感来自 Windows 平台 Listary 的「打开/保存对话框快捷跳转栏」。每当 macOS 弹出「打开」或「保存」面板时，FOS 会自动在对话框下方贴附一条轻量、可实时搜索的快捷跳转栏，让你一键过滤并跳转到 **Finder（访达）**、**Bloom** 和 **QSpace** 中当前打开的文件夹，以及你收藏的常用目录和最近访问的文件夹。
 
-- **当前版本**：`1.1.2`
+- **当前版本**：`1.1.3`
 - **Bundle ID**：`net.lesir.fos`
 - **芯片架构**：仅支持 Apple Silicon（`arm64`，不包含 `x86_64`）
 - **UI 技术栈**：纯指令式 AppKit（`NSPanel`、`NSViewController`、`NSTableView`、`NSVisualEffectView`、`NSStatusItem`）——无 SwiftUI
@@ -41,7 +41,7 @@
 
 ## 安装方式
 
-1. 下载 [FOS-1.1.2-arm64.dmg](https://github.com/lesir831/fos/releases/download/v1.1.2/FOS-1.1.2-arm64.dmg)。
+1. 下载 [FOS-1.1.3-arm64.dmg](https://github.com/lesir831/fos/releases/download/v1.1.3/FOS-1.1.3-arm64.dmg)。
 2. 双击打开 `.dmg` 镜像，将 **FOS.app** 拖入 **Applications（应用程序）** 文件夹。
 3. 启动 **FOS**（应用常驻顶部菜单栏），按提示授予所需系统权限即可使用。
 
@@ -90,7 +90,7 @@ swift test --arch arm64
 # 自动选择钥匙串中的 "Developer ID Application" 证书，启用 Hardened Runtime 与 Apple 安全时间戳
 ./scripts/build_app.sh --configuration release
 
-# 构建并签名可分发的 arm64 DMG -> build/FOS-1.1.2-arm64.dmg
+# 构建并签名可分发的 arm64 DMG -> build/FOS-1.1.3-arm64.dmg
 # 包含 FOS.app + Applications 替身 + HiDPI 背景（Resources/DMG/background.tiff）
 # + 自定义卷图标 + Finder .DS_Store 布局，并对 DMG 签名和校验
 ./scripts/build_dmg.sh --rebuild
@@ -101,7 +101,7 @@ swift test --arch arm64
 ./scripts/build_dmg.sh --rebuild --notarize-profile <profile-name>
 
 # 可选：重新生成 Resources/DMG/background.{png,@2x.png,tiff}
-swift ./scripts/generate_dmg_background.swift --version 1.1.2
+swift ./scripts/generate_dmg_background.swift --version 1.1.3
 
 # 可选：本地 ad-hoc 签名构建（无需 Developer ID 证书，不启用 Hardened Runtime）
 ./scripts/build_app.sh --configuration debug --adhoc

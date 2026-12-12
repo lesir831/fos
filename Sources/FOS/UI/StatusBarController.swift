@@ -38,6 +38,7 @@ public final class StatusBarController: NSObject, StatusBarControlling {
     public private(set) var openFolders: [FolderEntry] = []
 
     private let backingMenu: NSMenu
+    private let wink = IconWink()
     private let settings: FOSSettings
     private let folderProvider: (() async -> [FolderEntry])?
     private let testDialogHelper: TestDialogHelper
@@ -130,6 +131,7 @@ public final class StatusBarController: NSObject, StatusBarControlling {
 
     /// Removes the status item from the system menu bar (useful in tests or clean teardown).
     public func teardown() {
+        wink.stop()
         folderRefreshTask?.cancel()
         folderRefreshTask = nil
         clearMenuItemsForIdle()
@@ -653,6 +655,7 @@ extension StatusBarController: NSMenuDelegate {
             return
         }
         guard menu === backingMenu else { return }
+        wink.play(on: statusItem?.button)
         menuCloseGeneration &+= 1
         isMenuOpen = true
         if isMenuDirty || backingMenu.items.isEmpty {

@@ -838,7 +838,8 @@ final class FavoriteFolderRowView: NSTableCellView {
 final class AboutIconHaloView: NSView {
     private let iconSize: CGFloat
     private let haloLayer = CAGradientLayer()
-    private let iconImageView = NSImageView()
+    private let iconButton = NSButton()
+    private let wink = IconWink()
 
     init(iconSize: CGFloat = 96) {
         self.iconSize = iconSize
@@ -868,21 +869,27 @@ final class AboutIconHaloView: NSView {
         haloLayer.locations = [0.0, 0.45, 1.0]
         layer?.addSublayer(haloLayer)
 
-        iconImageView.imageScaling = .scaleProportionallyUpOrDown
-        iconImageView.wantsLayer = true
-        iconImageView.layer?.masksToBounds = false
-        iconImageView.setAccessibilityLabel("FOS 应用图标")
-        iconImageView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(iconImageView)
+        iconButton.isBordered = false
+        iconButton.imagePosition = .imageOnly
+        iconButton.imageScaling = .scaleProportionallyUpOrDown
+        (iconButton.cell as? NSButtonCell)?.highlightsBy = []
+        iconButton.target = self
+        iconButton.action = #selector(playWink)
+        iconButton.wantsLayer = true
+        iconButton.layer?.masksToBounds = false
+        iconButton.setAccessibilityLabel("FOS 应用图标")
+        iconButton.setAccessibilityHelp("点击眨眼")
+        iconButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconButton)
 
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: iconSize),
             heightAnchor.constraint(equalToConstant: iconSize),
 
-            iconImageView.topAnchor.constraint(equalTo: topAnchor),
-            iconImageView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            iconImageView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            iconImageView.bottomAnchor.constraint(equalTo: bottomAnchor)
+            iconButton.topAnchor.constraint(equalTo: topAnchor),
+            iconButton.leadingAnchor.constraint(equalTo: leadingAnchor),
+            iconButton.trailingAnchor.constraint(equalTo: trailingAnchor),
+            iconButton.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
 
         applyAppearance()
@@ -902,21 +909,55 @@ final class AboutIconHaloView: NSView {
         applyAppearance()
     }
 
+    @objc private func playWink() {
+        guard let original = iconButton.image else { return }
+        wink.play { [weak iconButton] openness in
+            iconButton?.image = Self.winkFrame(from: original, openness: openness)
+        }
+    }
+
+    static func winkFrame(from original: NSImage, openness: CGFloat) -> NSImage {
+        // The About icon is rasterized at 256px. Borrow a clean strip of the pane next to
+        // the wink and the left eye's color so the animation follows the system artwork.
+        guard openness > 0, let source = original.representations.first as? NSBitmapImageRep,
+              source.pixelsWide == 256, source.pixelsHigh == 256,
+              let eyeColor = source.colorAt(x: 111, y: 120),
+              let pane = source.cgImage?.cropping(to: CGRect(x: 155, y: 104, width: 8, height: 32)),
+              let frame = source.copy() as? NSBitmapImageRep,
+              let context = NSGraphicsContext(bitmapImageRep: frame)?.cgContext else { return original }
+
+        context.scaleBy(x: original.size.width / 256, y: original.size.height / 256)
+        context.draw(pane, in: CGRect(x: 128, y: 120, width: 28, height: 32))
+        // Map the menu glyph's eye center to the app icon. The open oval is slightly
+        // lower and taller here to match the 18 × 25 pixel left eye.
+        context.translateBy(x: 142, y: 256 - (117 + 2 * openness))
+        context.scaleBy(x: 6 + 0.65 * openness, y: -5.8 - 0.8 * openness)
+        context.translateBy(x: -11.15, y: -7.3)
+        context.setFillColor(eyeColor.cgColor)
+        IconWink.addEye(to: context, openness: openness)
+        context.fillPath()
+
+        let image = NSImage(size: original.size)
+        image.addRepresentation(frame)
+        return image
+    }
+
     private func applyAppearance() {
+        wink.stop()
         let dark = PrefsStyle.isDark(effectiveAppearance)
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let glowBase = NSColor(srgbRed: 0.20, green: 0.50, blue: 1.0, alpha: 1.0)
-            iconImageView.image = FOSTheme.appIconImage()
+            iconButton.image = FOSTheme.appIconImage()
             haloLayer.colors = [
                 glowBase.withAlphaComponent(dark ? 0.26 : 0.16).cgColor,
                 glowBase.withAlphaComponent(dark ? 0.09 : 0.05).cgColor,
                 glowBase.withAlphaComponent(0.0).cgColor
             ]
 
-            iconImageView.layer?.shadowColor = NSColor.black.cgColor
-            iconImageView.layer?.shadowOpacity = dark ? 0.38 : 0.16
-            iconImageView.layer?.shadowRadius = 8
-            iconImageView.layer?.shadowOffset = CGSize(width: 0, height: -3)
+            iconButton.layer?.shadowColor = NSColor.black.cgColor
+            iconButton.layer?.shadowOpacity = dark ? 0.38 : 0.16
+            iconButton.layer?.shadowRadius = 8
+            iconButton.layer?.shadowOffset = CGSize(width: 0, height: -3)
         }
     }
 }

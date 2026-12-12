@@ -42,6 +42,7 @@ public final class OutOfProcessStatusBarController: NSObject, StatusBarControlli
     private var pendingLaunchTask: Task<Void, Never>?
     private var handledActionForToken: Set<UUID> = []
     private var fallbackController: StatusBarController?
+    private let wink = IconWink()
 
     public init(
         settings: FOSSettings = .shared,
@@ -139,6 +140,7 @@ public final class OutOfProcessStatusBarController: NSObject, StatusBarControlli
     }
 
     public func teardown() {
+        wink.stop()
         dismissMenuIfOpen()
         if let fallbackController {
             fallbackController.teardown()
@@ -162,6 +164,7 @@ public final class OutOfProcessStatusBarController: NSObject, StatusBarControlli
     }
 
     @objc private func handleStatusButtonClick(_ sender: Any?) {
+        wink.play(on: statusItem?.button)
         if let process = activeProcess, process.isRunning {
             dismissMenuIfOpen()
             return
