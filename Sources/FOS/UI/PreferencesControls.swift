@@ -919,18 +919,20 @@ final class AboutIconHaloView: NSView {
     static func winkFrame(from original: NSImage, openness: CGFloat) -> NSImage {
         // The About icon is rasterized at 256px. Borrow a clean strip of the pane next to
         // the wink and the left eye's color so the animation follows the system artwork.
+        // The face moved up by 1/64 of the 206px tile, rounded to the nearest pixel.
+        let paneStrip = CGRect(x: 155, y: 101, width: 8, height: 32)
         guard openness > 0, let source = original.representations.first as? NSBitmapImageRep,
               source.pixelsWide == 256, source.pixelsHigh == 256,
-              let eyeColor = source.colorAt(x: 111, y: 120),
-              let pane = source.cgImage?.cropping(to: CGRect(x: 155, y: 104, width: 8, height: 32)),
+              let eyeColor = source.colorAt(x: 111, y: 117),
+              let pane = source.cgImage?.cropping(to: paneStrip),
               let frame = source.copy() as? NSBitmapImageRep,
               let context = NSGraphicsContext(bitmapImageRep: frame)?.cgContext else { return original }
 
         context.scaleBy(x: original.size.width / 256, y: original.size.height / 256)
-        context.draw(pane, in: CGRect(x: 128, y: 120, width: 28, height: 32))
+        context.draw(pane, in: CGRect(x: 128, y: 256 - paneStrip.maxY, width: 28, height: paneStrip.height))
         // Map the menu glyph's eye center to the app icon. The open oval is slightly
         // lower and taller here to match the 18 × 25 pixel left eye.
-        context.translateBy(x: 142, y: 256 - (117 + 2 * openness))
+        context.translateBy(x: 142, y: 256 - (114 + 2 * openness))
         context.scaleBy(x: 6 + 0.65 * openness, y: -5.8 - 0.8 * openness)
         context.translateBy(x: -11.15, y: -7.3)
         context.setFillColor(eyeColor.cgColor)

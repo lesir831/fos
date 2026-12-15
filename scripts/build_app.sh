@@ -195,7 +195,7 @@ resolve_signing_identity "${REQUESTED_IDENTITY}" "${EXPLICIT_ADHOC}"
 INFO_PLIST="${PROJECT_ROOT}/Resources/Info.plist"
 ENTITLEMENTS="${PROJECT_ROOT}/Resources/FOS.entitlements"
 APP_ICON_ICNS="${PROJECT_ROOT}/Resources/AppIcon/AppIcon.icns"
-APP_ICON_SOURCE="${PROJECT_ROOT}/Design/IconStudies/Round-04/B-Peep-Finder-Blue.icon"
+APP_ICON_SOURCE="${PROJECT_ROOT}/Design/IconStudies/Round-05/E-Split-2px.icon"
 ASSETS_XCASSETS="${PROJECT_ROOT}/Resources/Assets.xcassets"
 
 echo "==> Building FOS (${CONFIGURATION}, arm64-only)..."

@@ -905,13 +905,41 @@ final class UIBuilderTests: XCTestCase {
 
     // MARK: - 4. PreferencesWindowController Tests
 
-    func testAboutIconClickWinksAndRestoresOriginalArtwork() throws {
-        let halo = AboutIconHaloView()
-        let button = try XCTUnwrap(halo.subviews.compactMap { $0 as? NSButton }.first)
+    private func aboutIconArtwork() throws -> NSImage {
         // The SwiftPM test runner has its own application icon.
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let icon = try XCTUnwrap(NSImage(contentsOf: root.appendingPathComponent("Resources/AppIcon/AppIcon.iconset/icon_256x256.png")))
-        let original = FOSTheme.rasterizedImage(from: icon, size: NSSize(width: 128, height: 128))
+        return FOSTheme.rasterizedImage(from: icon, size: NSSize(width: 128, height: 128))
+    }
+
+    func testAboutWinkTracksRaisedFaceAndKeepsSmileClear() throws {
+        let original = try aboutIconArtwork()
+        let open = AboutIconHaloView.winkFrame(from: original, openness: 1)
+        let pixels = try XCTUnwrap(open.representations.first as? NSBitmapImageRep)
+
+        // Compare both open eyes across their vertical centerlines, ignoring antialiasing.
+        func eyeCenter(x: Int) throws -> Double {
+            let rows = (98...136).filter { y in
+                guard let color = pixels.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                return color.greenComponent < 0.4
+            }
+            XCTAssertGreaterThan(rows.count, 20)
+            return Double(try XCTUnwrap(rows.first) + XCTUnwrap(rows.last)) / 2
+        }
+        XCTAssertEqual(try eyeCenter(x: 111), try eyeCenter(x: 142), accuracy: 1.5)
+
+        // The upturned right corner is the tightest part of the gap.
+        for y in 148...155 {
+            let color = try XCTUnwrap(pixels.colorAt(x: 166, y: y)?.usingColorSpace(.sRGB))
+            XCTAssertLessThan(color.redComponent, 0.3)
+            XCTAssertGreaterThan(color.blueComponent, 0.85)
+        }
+    }
+
+    func testAboutIconClickWinksAndRestoresOriginalArtwork() throws {
+        let halo = AboutIconHaloView()
+        let button = try XCTUnwrap(halo.subviews.compactMap { $0 as? NSButton }.first)
+        let original = try aboutIconArtwork()
         button.image = original
         XCTAssertTrue(button.sendAction(button.action, to: button.target))
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.18))
@@ -919,9 +947,9 @@ final class UIBuilderTests: XCTestCase {
         XCTAssertEqual(frame === original, FOSTheme.prefersReducedMotion)
         let before = try XCTUnwrap(original.representations.first as? NSBitmapImageRep)
         let during = try XCTUnwrap(frame.representations.first as? NSBitmapImageRep)
-        XCTAssertEqual(before.colorAt(x: 111, y: 120), during.colorAt(x: 111, y: 120))
+        XCTAssertEqual(before.colorAt(x: 111, y: 117), during.colorAt(x: 111, y: 117))
         if !FOSTheme.prefersReducedMotion {
-            XCTAssertNotEqual(before.colorAt(x: 142, y: 124), during.colorAt(x: 142, y: 124))
+            XCTAssertNotEqual(before.colorAt(x: 142, y: 121), during.colorAt(x: 142, y: 121))
         }
         XCTAssertTrue(button.sendAction(button.action, to: button.target))
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.45))

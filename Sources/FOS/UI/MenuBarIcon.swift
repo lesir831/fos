@@ -9,8 +9,13 @@ extension FOSTheme {
     static func menuBarIconImage(eyeOpenness: CGFloat) -> NSImage {
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            context.saveGState()
+            defer { context.restoreGState() }
             context.setFillColor(gray: 0, alpha: 1)
 
+            // E-Split moves each half by 16/1024 of the icon, including the animated eye.
+            let offset: CGFloat = 18.0 / 64
+            context.translateBy(x: 0, y: -offset)
             // Round the pane before tilting it, as in the app icon.
             var tilt = CGAffineTransform(translationX: 9, y: 7.2).rotated(by: -2.65 * .pi / 180)
             let pane = CGPath(
@@ -24,6 +29,7 @@ extension FOSTheme {
             context.drawPath(using: .eoFill)
 
             // Keep clear space between the floating shortcut bar and the lower edge of the pane.
+            context.translateBy(x: 0, y: 2 * offset)
             context.move(to: CGPoint(x: 4.8, y: 13.6))
             context.addQuadCurve(to: CGPoint(x: 14.2, y: 12.5), control: CGPoint(x: 10.6, y: 13.9))
             context.addQuadCurve(to: CGPoint(x: 14.9, y: 12.9), control: CGPoint(x: 14.9, y: 12.2))
